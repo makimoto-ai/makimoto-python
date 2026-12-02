@@ -4,6 +4,23 @@ All notable changes to `makimoto-kawa` are documented here. Format loosely follo
 
 <!-- version list -->
 
+## v0.3.1 (2026-12-02)
+
+### Bug Fixes
+
+- Keep the backoff when Retry-After is 0, and align the docs
+  ([#20](https://github.com/makimoto-ai/makimoto-python/pull/20),
+  [`50c3b90`](https://github.com/makimoto-ai/makimoto-python/commit/50c3b90d642164524b14d48d913cca0bbd062703))
+
+- Wait up to 20 minutes for a job so cold starts don't time out
+  ([#20](https://github.com/makimoto-ai/makimoto-python/pull/20),
+  [`50c3b90`](https://github.com/makimoto-ai/makimoto-python/commit/50c3b90d642164524b14d48d913cca0bbd062703))
+
+- Wait up to 20 minutes for a job, with backoff and retries
+  ([#20](https://github.com/makimoto-ai/makimoto-python/pull/20),
+  [`50c3b90`](https://github.com/makimoto-ai/makimoto-python/commit/50c3b90d642164524b14d48d913cca0bbd062703))
+
+
 ## v0.3.0 (2026-10-28)
 
 ### Bug Fixes
