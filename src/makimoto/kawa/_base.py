@@ -242,6 +242,10 @@ class _BaseKawaClient:
     # -- create_transcription helpers --------------------------------------- #
 
     @staticmethod
+    def _idempotency_header(key: str | None) -> dict[str, str]:
+        return {} if key is None else {"Idempotency-Key": key}
+
+    @staticmethod
     def _content_type(path: Path) -> str:
         return _CONTENT_TYPE_BY_EXTENSION.get(
             path.suffix.lower(), "application/octet-stream"

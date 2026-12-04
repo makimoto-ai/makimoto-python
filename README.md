@@ -91,6 +91,8 @@ for update in client.poll(job.job_id):
     print(update.status)
 ```
 
+Both calls take an `idempotency_key=`, such as `str(uuid.uuid4())`, that makes the request safe to repeat, for example after a timeout. A repeat with the same key creates nothing: it returns the job the first request created, and `client.last_status` is 200 rather than 202. A key stays with its job even if the job fails, so try a failed job again with a new key.
+
 Once a transcription has succeeded, summarise or tag it by its `job_id`. Both return a new job, fetched or polled the same way as a transcription, through its own `job_id`, not the source transcription's:
 
 ```python

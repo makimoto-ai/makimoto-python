@@ -114,7 +114,14 @@ class KawaClient(_BaseKawaClient):
 
     # -- internals ---------------------------------------------------------- #
 
-    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """The one place every HTTP call goes through.
 
         Records `last_status`/`last_headers` for debugging, parses the JSON
@@ -125,6 +132,8 @@ class KawaClient(_BaseKawaClient):
         Args:
             method (str): HTTP method, e.g. ``"GET"`` or ``"POST"``.
             path (str): Request path, appended to ``api_url``.
+            headers (dict[str, str] | None): Headers to send as well as
+                the Authorization header, overriding it on a clash.
             **kwargs (Any): Forwarded to ``httpx2.Client.request``; a
                 ``timeout`` key overrides ``self.timeout`` for this call.
 
@@ -137,7 +146,11 @@ class KawaClient(_BaseKawaClient):
         # Upload streams the file, so allow a longer timeout for POST.
         timeout = kwargs.pop("timeout", self.timeout)
         response = self._session.request(
-            method, self._url(path), headers=self._headers(), timeout=timeout, **kwargs
+            method,
+            self._url(path),
+            headers={**self._headers(), **(headers or {})},
+            timeout=timeout,
+            **kwargs,
         )
         self.last_status = response.status_code
         self.last_headers = dict(response.headers)
@@ -259,6 +272,7 @@ class KawaClient(_BaseKawaClient):
         *,
         language: str | None = None,
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> Job:
         """POST /v1/transcriptions - submit a recording for transcription.
 
@@ -266,27 +280,44 @@ class KawaClient(_BaseKawaClient):
         API's 15 MB limit, are uploaded straight to storage first
         (``POST /v1/uploads``) and the job is created from that upload.
 
+        Pass ``idempotency_key`` to make the request safe to repeat, for
+        example after a timeout. A later request from the same account with
+        the same key creates nothing: it returns the job the first request
+        created, in its current status, and ignores its own other arguments.
+        The API answers such a repeat with 200 rather than 202, so
+        ``client.last_status`` tells the two apart. The key stays with its
+        job, a failed one included, until the job is deleted, so trying a
+        failed job again needs a new key.
+
         Args:
             file_path (str | Path): Path to the MP3, WAV, M4A or FLAC file to upload.
             language (str | None): Optional language hint for transcription.
             metadata (dict[str, Any] | None): Optional metadata to attach to
                 the job.
+            idempotency_key (str | None): Sent as the ``Idempotency-Key``
+                header: 1 to 255 printable ASCII characters, such as a new
+                UUID for each job you mean to create.
 
         Returns:
-            Job: The newly created job (typically ``queued`` or ``processing``).
+            Job: The newly created job (typically ``queued`` or ``processing``),
+                or the job an earlier request with the same
+                ``idempotency_key`` created.
 
         Raises:
             KawaError: If the API, or storage for a large file, returns a
-                non-2xx response.
+                non-2xx response, such as a 400 with code
+                ``INVALID_IDEMPOTENCY_KEY`` for a malformed key.
             KawaValidationError: If the response doesn't match `Job`'s shape.
         """
         path = Path(file_path)
         mime = self._content_type(path)
+        headers = self._idempotency_header(idempotency_key)
         if path.stat().st_size <= MULTIPART_MAX_BYTES:
             with path.open("rb") as handle:
                 body = self._request(
                     "POST",
                     "/v1/transcriptions",
+                    headers=headers,
                     files={"file": (path.name, handle, mime)},
                     data=self._multipart_fields(language, metadata),
                     timeout=120.0,
@@ -297,6 +328,7 @@ class KawaClient(_BaseKawaClient):
         body = self._request(
             "POST",
             "/v1/transcriptions",
+            headers=headers,
             json=self._json_job_body(
                 upload_id=upload_id, language=language, metadata=metadata
             ),
@@ -336,6 +368,7 @@ class KawaClient(_BaseKawaClient):
         audio_auth: AudioAuth | None = None,
         language: str | None = None,
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> Job:
         """POST /v1/transcriptions - transcribe audio the API fetches from a link.
 
@@ -348,6 +381,13 @@ class KawaClient(_BaseKawaClient):
         ``audio_fetch_failed``, ``audio_too_large`` or ``fetch_timeout``.
         Follow the job with ``poll()``.
 
+        ``idempotency_key`` makes the request safe to repeat, as for
+        `create_transcription()`: a repeat returns the first request's job
+        with 200 rather than 202 (see ``client.last_status``), and a failed
+        job keeps its key until it is deleted. A 503 with code
+        ``AUDIO_FETCH_UNAVAILABLE`` frees the key, so the same request, key
+        included, can be sent again shortly.
+
         Args:
             audio_url (str): HTTPS link to the audio, such as a presigned
                 link to your own storage.
@@ -356,9 +396,13 @@ class KawaClient(_BaseKawaClient):
             language (str | None): Optional language hint for transcription.
             metadata (dict[str, Any] | None): Optional metadata to attach to
                 the job.
+            idempotency_key (str | None): Sent as the ``Idempotency-Key``
+                header: 1 to 255 printable ASCII characters, such as a new
+                UUID for each job you mean to create.
 
         Returns:
-            Job: The newly created job, ``queued``.
+            Job: The newly created job, ``queued``, or the job an earlier
+                request with the same ``idempotency_key`` created.
 
         Raises:
             KawaError: If the API returns a non-2xx response, such as a 400
@@ -369,6 +413,7 @@ class KawaClient(_BaseKawaClient):
         body = self._request(
             "POST",
             "/v1/transcriptions",
+            headers=self._idempotency_header(idempotency_key),
             json=self._json_job_body(
                 audio_url=audio_url,
                 audio_auth=audio_auth,

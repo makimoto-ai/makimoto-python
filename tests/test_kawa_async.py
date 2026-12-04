@@ -976,6 +976,96 @@ async def test_storage_error_message_is_unescaped(httpx2_mock, tmp_path):
         )
 
 
+# -- idempotency_key: a submission that's safe to repeat ----------------------------- #
+
+
+async def test_a_direct_upload_sends_the_idempotency_key(httpx2_mock, tmp_path):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+
+    await make_client().create_transcription(
+        audio_of_size(tmp_path, 16), idempotency_key="key-1"
+    )
+
+    assert create.calls.last.request.headers["idempotency-key"] == "key-1"
+
+
+async def test_a_presigned_upload_sends_the_idempotency_key_only_to_create_the_job(
+    httpx2_mock, tmp_path
+):
+    uploads, storage = mock_upload(httpx2_mock)
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+
+    await make_client().create_transcription(
+        audio_of_size(tmp_path, MULTIPART_MAX_BYTES + 1), idempotency_key="key-1"
+    )
+
+    assert create.calls.last.request.headers["idempotency-key"] == "key-1"
+    assert "idempotency-key" not in uploads.calls.last.request.headers
+    assert "idempotency-key" not in storage.calls.last.request.headers
+
+
+async def test_create_transcription_from_url_sends_the_idempotency_key(httpx2_mock):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+
+    await make_client().create_transcription_from_url(
+        AUDIO_URL, idempotency_key="key-1"
+    )
+
+    assert create.calls.last.request.headers["idempotency-key"] == "key-1"
+
+
+@pytest.mark.parametrize(
+    "size", [16, MULTIPART_MAX_BYTES + 1], ids=["direct", "presigned"]
+)
+async def test_create_transcription_sends_no_idempotency_key_unless_given(
+    httpx2_mock, tmp_path, size
+):
+    if size > MULTIPART_MAX_BYTES:
+        mock_upload(httpx2_mock)
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+
+    await make_client().create_transcription(audio_of_size(tmp_path, size))
+
+    assert "idempotency-key" not in create.calls.last.request.headers
+
+
+async def test_create_transcription_from_url_sends_no_idempotency_key_unless_given(
+    httpx2_mock,
+):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+
+    await make_client().create_transcription_from_url(AUDIO_URL)
+
+    assert "idempotency-key" not in create.calls.last.request.headers
+
+
+async def test_a_repeated_idempotency_key_returns_the_first_job_with_a_200(
+    httpx2_mock, tmp_path
+):
+    first_job = {**QUEUED, "job_id": "first-job", "status": "failed"}
+    httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(200, json=first_job)
+    )
+    client = make_client()
+
+    job = await client.create_transcription(
+        audio_of_size(tmp_path, 16), idempotency_key="key-1"
+    )
+
+    assert (job.job_id, job.status) == ("first-job", "failed")
+    assert client.last_status == 200
+
+
 # -- poll: time limit, backoff and temporary errors ---------------------------------- #
 
 
