@@ -100,6 +100,7 @@ async def test_list_jobs_sends_pagination_and_filters(httpx2_mock):
         language="en",
         created_after="2026-01-01T00:00:00Z",
         job_id="11111111-1111-1111-1111-111111111111",
+        flow_run_id="22222222-2222-2222-2222-222222222222",
     )
     sent = route.calls.last.request.url.params
     assert sent["limit"] == "5"
@@ -109,6 +110,7 @@ async def test_list_jobs_sends_pagination_and_filters(httpx2_mock):
     assert sent["language"] == "en"
     assert sent["created_after"] == "2026-01-01T00:00:00Z"
     assert sent["job_id"] == "11111111-1111-1111-1111-111111111111"
+    assert sent["flow_run_id"] == "22222222-2222-2222-2222-222222222222"
 
 
 async def test_list_jobs_omits_unset_params(httpx2_mock):
@@ -154,6 +156,31 @@ async def test_iter_jobs_stops_when_first_page_has_no_cursor(httpx2_mock):
     )
     job_ids = [job.job_id async for job in make_client().iter_jobs()]
     assert job_ids == ["solo"]
+
+
+async def test_iter_jobs_passes_flow_run_id_on_every_page(httpx2_mock):
+    route = httpx2_mock.get(f"{BASE_URL}/v1/transcriptions").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={"transcriptions": [{"job_id": "a"}], "next_cursor": "page-2"},
+            ),
+            httpx.Response(200, json={"transcriptions": [{"job_id": "b"}]}),
+        ]
+    )
+    job_ids = [
+        job.job_id
+        async for job in make_client().iter_jobs(
+            flow_run_id="22222222-2222-2222-2222-222222222222"
+        )
+    ]
+    assert job_ids == ["a", "b"]
+    first, second = (dict(call.request.url.params) for call in route.calls)
+    assert first == {"flow_run_id": "22222222-2222-2222-2222-222222222222"}
+    assert second == {
+        "flow_run_id": "22222222-2222-2222-2222-222222222222",
+        "cursor": "page-2",
+    }
 
 
 # -- create_transcription ------------------------------------------------------------ #

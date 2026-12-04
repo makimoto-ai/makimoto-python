@@ -155,6 +155,7 @@ def test_list_jobs_sends_pagination_and_filters(httpx2_mock):
         language="en",
         created_after="2026-01-01T00:00:00Z",
         job_id="11111111-1111-1111-1111-111111111111",
+        flow_run_id="22222222-2222-2222-2222-222222222222",
     )
     sent = route.calls.last.request.url.params
     assert sent["limit"] == "5"
@@ -164,6 +165,7 @@ def test_list_jobs_sends_pagination_and_filters(httpx2_mock):
     assert sent["language"] == "en"
     assert sent["created_after"] == "2026-01-01T00:00:00Z"
     assert sent["job_id"] == "11111111-1111-1111-1111-111111111111"
+    assert sent["flow_run_id"] == "22222222-2222-2222-2222-222222222222"
 
 
 def test_list_jobs_filters_by_job_type(httpx2_mock):
@@ -247,6 +249,31 @@ def test_iter_jobs_passes_job_type_filter_on_every_page(httpx2_mock):
     )
     list(make_client().iter_jobs(job_type="tags"))
     assert route.calls.last.request.url.params["type"] == "tags"
+
+
+def test_iter_jobs_passes_flow_run_id_on_every_page(httpx2_mock):
+    route = httpx2_mock.get(f"{BASE_URL}/v1/transcriptions").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={"transcriptions": [{"job_id": "a"}], "next_cursor": "page-2"},
+            ),
+            httpx.Response(200, json={"transcriptions": [{"job_id": "b"}]}),
+        ]
+    )
+    job_ids = [
+        job.job_id
+        for job in make_client().iter_jobs(
+            flow_run_id="22222222-2222-2222-2222-222222222222"
+        )
+    ]
+    assert job_ids == ["a", "b"]
+    first, second = (dict(call.request.url.params) for call in route.calls)
+    assert first == {"flow_run_id": "22222222-2222-2222-2222-222222222222"}
+    assert second == {
+        "flow_run_id": "22222222-2222-2222-2222-222222222222",
+        "cursor": "page-2",
+    }
 
 
 # -- get_job --------------------------------------------------------------- #
