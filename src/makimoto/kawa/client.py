@@ -16,12 +16,22 @@ from ._base import (
     MULTIPART_MAX_BYTES,
     POLL_TIMEOUT_SECONDS,
     _BaseKawaClient,
+    _is_redaction_busy,
     _is_transient,
     _PollSchedule,
+    _redaction_busy_schedule,
     _Upload,
 )
 from .exceptions import KawaError, KawaTimeoutError, error_from_response
-from .models import AudioAuth, Job, TranscriptionPage
+from .models import (
+    AudioAuth,
+    Job,
+    RedactionDetail,
+    RedactionPage,
+    RedactionRecord,
+    RedactionResult,
+    TranscriptionPage,
+)
 
 # Raw request/response logging already comes from httpx2's own "httpx2"
 # logger (enable it directly if that's all you need). This logger is only
@@ -167,9 +177,14 @@ class KawaClient(_BaseKawaClient):
         return body
 
     def _retrying(
-        self, call: Callable[[], _T], schedule: _PollSchedule, label: str
+        self,
+        call: Callable[[], _T],
+        schedule: _PollSchedule,
+        label: str,
+        retryable: Callable[[Exception], bool] = _is_transient,
     ) -> _T:
-        """Run `call`, retrying a temporary failure until `schedule` says stop.
+        """Run `call`, retrying a failure `retryable` accepts (by default a
+        temporary one) until `schedule` says stop.
 
         Logs each retry at INFO as ``"<label> in <wait> s after: <error>"``.
         """
@@ -177,7 +192,7 @@ class KawaClient(_BaseKawaClient):
             try:
                 return call()
             except (KawaError, httpx2.TransportError) as exc:
-                wait = schedule.after_error(exc)
+                wait = schedule.after_error(exc, retryable)
                 if wait is None:
                     raise
                 logger.info("%s in %.0f s after: %r", label, wait, exc)
@@ -552,6 +567,181 @@ class KawaClient(_BaseKawaClient):
         if transcript_text is not None:
             body["transcript_text"] = transcript_text
         return self._parse(Job, self._request("POST", "/v1/tag", json=body))
+
+    def redact(
+        self,
+        transcription_job_id: str | None = None,
+        *,
+        transcript_text: str | None = None,
+    ) -> RedactionResult:
+        """POST /v1/redact - replace the personal data in a transcript.
+
+        Synchronous. The redacted text comes back in the response, and
+        there is no job to poll. Each item found is replaced by its type in
+        brackets, such as ``[PERSON]`` or ``[NRIC]``, and listed in
+        ``entities`` with its position in the original transcript.
+        Positions count UTF-16 code units, not Python characters.
+        `RedactedEntity` shows how to convert them.
+
+        Exactly one of ``transcription_job_id`` or ``transcript_text`` must
+        be given, the API rejects zero or both with a 400.
+        ``transcript_text`` is sent as given, untrimmed, so the positions
+        index it exactly. In production a request body over 16 KB is
+        refused with a 413 before it reaches the API, so send a longer
+        transcript by its ``transcription_job_id``.
+
+        A 503 with code ``REDACTION_BUSY`` means detection is at capacity.
+        `redact()` retries it for up to a minute, waiting 1 s at first and
+        up to 15 s between tries. No other error is retried. A network
+        error can come after the API has already redacted and recorded the
+        call, so repeating the call is your choice.
+
+        The API records each call, failed ones included, except a 500 and
+        the 413 above. Each busy answer is recorded as a failed call. A
+        call's ``redaction_id`` is in its result, or in
+        ``details.redaction_id`` of a failed call's error body. Read the
+        records with `list_redactions()` and `get_redaction()`.
+
+        Args:
+            transcription_job_id (str | None): One of the caller's own
+                transcription jobs, in status ``succeeded``. Mutually
+                exclusive with ``transcript_text``.
+            transcript_text (str | None): A transcript to redact directly, of
+                up to 100,000 characters. Mutually exclusive with
+                ``transcription_job_id``.
+
+        Returns:
+            RedactionResult: The redacted text, what was replaced and, for a
+                ``transcription_job_id``, the redacted segments.
+
+        Raises:
+            TranscriptionExpiredError: If ``transcription_job_id`` names a
+                transcription past its 90-day retention (a 410). Retrying
+                won't help. Send the text you kept as ``transcript_text``.
+            KawaError: If the API returns a non-2xx response, such as a 409
+                with code ``TRANSCRIPTION_NOT_READY`` (the transcription
+                hasn't succeeded yet, so send the same request later), a 422
+                with code ``TRANSCRIPT_EMPTY``, a 502 with code
+                ``REDACTION_FAILED``, or a ``REDACTION_BUSY`` 503 that lasts
+                over a minute.
+            KawaValidationError: If the response doesn't match
+                `RedactionResult`'s shape.
+            httpx2.TransportError: On a network error.
+        """
+        body: dict[str, str] = {}
+        if transcription_job_id is not None:
+            body["transcription_job_id"] = transcription_job_id
+        if transcript_text is not None:
+            body["transcript_text"] = transcript_text
+        response = self._retrying(
+            lambda: self._request("POST", "/v1/redact", json=body),
+            _redaction_busy_schedule(),
+            "redact() retrying",
+            retryable=_is_redaction_busy,
+        )
+        return self._parse(RedactionResult, response)
+
+    def list_redactions(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        status: str | None = None,
+        source: str | None = None,
+        created_after: str | None = None,
+        redaction_id: str | None = None,
+    ) -> RedactionPage:
+        """GET /v1/redactions - one page of the account's redaction records.
+
+        Each `redact()` call leaves a record, and so does each redaction in
+        the dashboard. Records come most recent first, without the redacted
+        output, which `get_redaction()` returns. Keyset-paginated like
+        `list_jobs()`: ``limit`` defaults to 10 server-side and is capped
+        at 100, and ``cursor=page.next_cursor`` fetches the next page.
+        ``status`` (``"succeeded"`` or ``"failed"``), ``source`` (``"text"``
+        or ``"transcription"``), ``created_after`` (an ISO 8601 timestamp)
+        and ``redaction_id`` (a UUID) are optional filters, composed with
+        AND. Each argument is passed straight through as a query parameter,
+        so an invalid value raises `KawaError` from the API.
+        """
+        params = {
+            "limit": limit,
+            "cursor": cursor,
+            "status": status,
+            "source": source,
+            "created_after": created_after,
+            "redaction_id": redaction_id,
+        }
+        query = {k: v for k, v in params.items() if v is not None}
+        body = self._request("GET", "/v1/redactions", params=query)
+        return self._parse(RedactionPage, body)
+
+    def iter_redactions(
+        self,
+        *,
+        page_size: int | None = None,
+        status: str | None = None,
+        source: str | None = None,
+        created_after: str | None = None,
+        redaction_id: str | None = None,
+    ) -> Iterator[RedactionRecord]:
+        """Yield every matching redaction record, fetching further pages.
+
+        A wrapper around `list_redactions()`. ``page_size`` sets each
+        request's ``limit``, not how many records this yields. The filters
+        are `list_redactions()`'s, sent with every page's request.
+        """
+        cursor: str | None = None
+        while True:
+            page = self.list_redactions(
+                limit=page_size,
+                cursor=cursor,
+                status=status,
+                source=source,
+                created_after=created_after,
+                redaction_id=redaction_id,
+            )
+            yield from page.redactions
+            if page.next_cursor is None:
+                return
+            cursor = page.next_cursor
+
+    def get_redaction(self, redaction_id: str) -> RedactionDetail:
+        """GET /v1/redactions/{redaction_id} - one record, with its redacted output.
+
+        ``redacted_text`` and ``redacted_segments`` are `None` for a failed
+        call, and once the output has been deleted at the end of retention,
+        when ``content_expired`` is `True`.
+
+        Args:
+            redaction_id (str): The record's identifier.
+
+        Returns:
+            RedactionDetail: The record and its redacted output.
+
+        Raises:
+            KawaError: If the API returns a non-2xx response, such as a 404
+                with code ``REDACTION_NOT_FOUND`` for a deleted record.
+            KawaValidationError: If the response doesn't match
+                `RedactionDetail`'s shape.
+        """
+        body = self._request("GET", f"/v1/redactions/{redaction_id}")
+        return self._parse(RedactionDetail, body)
+
+    def delete_redaction(self, redaction_id: str) -> None:
+        """DELETE /v1/redactions/{redaction_id} - delete a record and its output.
+
+        The API answers 202. The record then leaves `list_redactions()`, and
+        `get_redaction()` or a second delete raises a 404.
+
+        Args:
+            redaction_id (str): The record's identifier.
+
+        Raises:
+            KawaError: If the API returns a non-2xx response, such as a 404
+                with code ``REDACTION_NOT_FOUND``.
+        """
+        self._request("DELETE", f"/v1/redactions/{redaction_id}")
 
     def poll(
         self,
