@@ -16,12 +16,14 @@ from ._base import (
     MULTIPART_MAX_BYTES,
     POLL_TIMEOUT_SECONDS,
     _BaseKawaClient,
+    _is_redaction_busy,
     _is_transient,
     _PollSchedule,
+    _redaction_busy_schedule,
     _Upload,
 )
 from .exceptions import KawaError, KawaTimeoutError, error_from_response
-from .models import AudioAuth, Job, TranscriptionPage
+from .models import AudioAuth, Job, RedactionResult, TranscriptionPage
 
 # See client.py's own logger comment: same rationale, own logger (own
 # NullHandler) since this is a sibling module, not a parent/child of
@@ -168,9 +170,14 @@ class AsyncKawaClient(_BaseKawaClient):
         return body
 
     async def _retrying(
-        self, call: Callable[[], Awaitable[_T]], schedule: _PollSchedule, label: str
+        self,
+        call: Callable[[], Awaitable[_T]],
+        schedule: _PollSchedule,
+        label: str,
+        retryable: Callable[[Exception], bool] = _is_transient,
     ) -> _T:
-        """Await `call`, retrying a temporary failure until `schedule` says stop.
+        """Await `call`, retrying a failure `retryable` accepts (by default a
+        temporary one) until `schedule` says stop.
 
         Logs each retry at INFO as ``"<label> in <wait> s after: <error>"``.
         """
@@ -178,7 +185,7 @@ class AsyncKawaClient(_BaseKawaClient):
             try:
                 return await call()
             except (KawaError, httpx2.TransportError) as exc:
-                wait = schedule.after_error(exc)
+                wait = schedule.after_error(exc, retryable)
                 if wait is None:
                     raise
                 logger.info("%s in %.0f s after: %r", label, wait, exc)
@@ -561,6 +568,78 @@ class AsyncKawaClient(_BaseKawaClient):
         if transcript_text is not None:
             body["transcript_text"] = transcript_text
         return self._parse(Job, await self._request("POST", "/v1/tag", json=body))
+
+    async def redact(
+        self,
+        transcription_job_id: str | None = None,
+        *,
+        transcript_text: str | None = None,
+    ) -> RedactionResult:
+        """POST /v1/redact - replace the personal data in a transcript.
+
+        Synchronous. The redacted text comes back in the response, and
+        there is no job to poll. Each item found is replaced by its type in
+        brackets, such as ``[PERSON]`` or ``[NRIC]``, and listed in
+        ``entities`` with its position in the original transcript.
+        Positions count UTF-16 code units, not Python characters.
+        `RedactedEntity` shows how to convert them.
+
+        Exactly one of ``transcription_job_id`` or ``transcript_text`` must
+        be given, the API rejects zero or both with a 400.
+        ``transcript_text`` is sent as given, untrimmed, so the positions
+        index it exactly. In production a request body over 16 KB is
+        refused with a 413 before it reaches the API, so send a longer
+        transcript by its ``transcription_job_id``.
+
+        A 503 with code ``REDACTION_BUSY`` means detection is at capacity.
+        `redact()` retries it for up to a minute, waiting 1 s at first and
+        up to 15 s between tries. No other error is retried. A network
+        error can come after the API has already redacted and recorded the
+        call, so repeating the call is your choice.
+
+        The API records each call, failed ones included, except a 500 and
+        the 413 above. Each busy answer is recorded as a failed call. A
+        call's ``redaction_id`` is in its result, or in
+        ``details.redaction_id`` of a failed call's error body.
+
+        Args:
+            transcription_job_id (str | None): One of the caller's own
+                transcription jobs, in status ``succeeded``. Mutually
+                exclusive with ``transcript_text``.
+            transcript_text (str | None): A transcript to redact directly, of
+                up to 100,000 characters. Mutually exclusive with
+                ``transcription_job_id``.
+
+        Returns:
+            RedactionResult: The redacted text, what was replaced and, for a
+                ``transcription_job_id``, the redacted segments.
+
+        Raises:
+            TranscriptionExpiredError: If ``transcription_job_id`` names a
+                transcription past its 90-day retention (a 410). Retrying
+                won't help. Send the text you kept as ``transcript_text``.
+            KawaError: If the API returns a non-2xx response, such as a 409
+                with code ``TRANSCRIPTION_NOT_READY`` (the transcription
+                hasn't succeeded yet, so send the same request later), a 422
+                with code ``TRANSCRIPT_EMPTY``, a 502 with code
+                ``REDACTION_FAILED``, or a ``REDACTION_BUSY`` 503 that lasts
+                over a minute.
+            KawaValidationError: If the response doesn't match
+                `RedactionResult`'s shape.
+            httpx2.TransportError: On a network error.
+        """
+        body: dict[str, str] = {}
+        if transcription_job_id is not None:
+            body["transcription_job_id"] = transcription_job_id
+        if transcript_text is not None:
+            body["transcript_text"] = transcript_text
+        response = await self._retrying(
+            lambda: self._request("POST", "/v1/redact", json=body),
+            _redaction_busy_schedule(),
+            "redact() retrying",
+            retryable=_is_redaction_busy,
+        )
+        return self._parse(RedactionResult, response)
 
     async def poll(
         self,

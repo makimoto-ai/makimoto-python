@@ -14,6 +14,8 @@ from makimoto.kawa import (
     KawaError,
     KawaTimeoutError,
     KawaValidationError,
+    RedactedEntity,
+    Segment,
     SummaryResult,
     TranscriptionExpiredError,
     TranscriptResult,
@@ -504,7 +506,11 @@ EXPIRED_BODY = {
 
 @pytest.mark.parametrize(
     ("method", "path"),
-    [("create_summary", "/v1/summarize"), ("create_tags", "/v1/tag")],
+    [
+        ("create_summary", "/v1/summarize"),
+        ("create_tags", "/v1/tag"),
+        ("redact", "/v1/redact"),
+    ],
 )
 async def test_an_expired_transcription_raises_transcription_expired_error(
     httpx2_mock, method, path
@@ -1382,3 +1388,152 @@ async def test_transcribe_retries_an_upload_that_fails_to_start(
 
     assert job.status == "succeeded"
     assert uploads.call_count == 2
+
+
+# -- redact: synchronous, retried only while detection is busy ----------------------- #
+
+REDACTED_BY_JOB = {
+    "redaction_id": "8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b",
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "redacted_text": "Agent: And your name?\nSpeaker 1: [PERSON], NRIC [NRIC].",
+    "entities": [
+        {"type": "PERSON", "start": 33, "end": 45, "score": 0.85},
+        {"type": "NRIC", "start": 52, "end": 61, "score": 0.5},
+    ],
+    "segments": [
+        {
+            "time_start": 0.0,
+            "time_end": 1.4,
+            "speaker_id": 0,
+            "speaker_alias": "Agent",
+            "text": "And your name?",
+        },
+        {
+            "time_start": 1.9,
+            "time_end": 4.6,
+            "speaker_id": 1,
+            "speaker_alias": "",
+            "text": "[PERSON], NRIC [NRIC].",
+        },
+    ],
+    "requestId": "req-1",
+}
+
+REDACTED_TEXT = {
+    "redaction_id": "8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b",
+    "trace_id": None,
+    "redacted_text": "  Customer: [PERSON] here.\n",
+    "entities": [{"type": "PERSON", "start": 12, "end": 24, "score": 0.9}],
+    "requestId": "req-1",
+}
+
+
+def redaction_error(status, code):
+    return httpx.Response(
+        status,
+        json={
+            "error": {
+                "code": code,
+                "message": "Redaction failed.",
+                "details": {"redaction_id": "11111111-1111-1111-1111-111111111111"},
+            },
+            "requestId": "req-1",
+        },
+    )
+
+
+async def test_redact_by_job_id_returns_the_redacted_segments(httpx2_mock):
+    route = httpx2_mock.post(f"{BASE_URL}/v1/redact").mock(
+        return_value=httpx.Response(200, json=REDACTED_BY_JOB)
+    )
+
+    result = await make_client().redact("transcription-1")
+
+    assert json.loads(route.calls.last.request.content) == {
+        "transcription_job_id": "transcription-1"
+    }
+    assert result.redaction_id == "8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b"
+    assert result.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert result.redacted_text.endswith("[PERSON], NRIC [NRIC].")
+    assert result.entities == [
+        RedactedEntity(type="PERSON", start=33, end=45, score=0.85),
+        RedactedEntity(type="NRIC", start=52, end=61, score=0.5),
+    ]
+    assert result.segments == [
+        Segment(
+            time_start=0.0,
+            time_end=1.4,
+            speaker_id=0,
+            speaker_alias="Agent",
+            text="And your name?",
+        ),
+        Segment(
+            time_start=1.9,
+            time_end=4.6,
+            speaker_id=1,
+            speaker_alias="Speaker 1",
+            text="[PERSON], NRIC [NRIC].",
+        ),
+    ]
+
+
+async def test_redact_sends_transcript_text_untrimmed(httpx2_mock):
+    route = httpx2_mock.post(f"{BASE_URL}/v1/redact").mock(
+        return_value=httpx.Response(200, json=REDACTED_TEXT)
+    )
+    text = "  Customer: Tay Wei Ming here.\n"
+
+    result = await make_client().redact(transcript_text=text)
+
+    assert json.loads(route.calls.last.request.content) == {"transcript_text": text}
+    assert result.redacted_text == "  Customer: [PERSON] here.\n"
+    assert result.trace_id is None
+    assert text[12:24] == "Tay Wei Ming"
+    assert result.entities[0].start == 12
+    assert result.segments == []
+
+
+async def test_redact_retries_while_detection_is_busy(httpx2_mock, clock):
+    route = httpx2_mock.post(f"{BASE_URL}/v1/redact").mock(
+        side_effect=[
+            redaction_error(503, "REDACTION_BUSY"),
+            redaction_error(503, "REDACTION_BUSY"),
+            httpx.Response(200, json=REDACTED_TEXT),
+        ]
+    )
+
+    result = await make_client().redact(
+        transcript_text="  Customer: Tay Wei Ming here.\n"
+    )
+
+    assert result.redacted_text == "  Customer: [PERSON] here.\n"
+    assert route.call_count == 3
+    assert clock["sleeps"] == [1, 1.5]
+
+
+async def test_redact_raises_when_detection_stays_busy_for_a_minute(httpx2_mock, clock):
+    httpx2_mock.post(f"{BASE_URL}/v1/redact").mock(
+        return_value=redaction_error(503, "REDACTION_BUSY")
+    )
+
+    with pytest.raises(KawaError) as raised:
+        await make_client().redact(transcript_text="Tay Wei Ming")
+
+    assert raised.value.status_code == 503
+    assert raised.value.code == "REDACTION_BUSY"
+    assert clock["now"] == 60
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [redaction_error(502, "REDACTION_FAILED"), httpx2.ConnectError("connection reset")],
+    ids=["redaction-failed", "network-error"],
+)
+async def test_redact_does_not_retry_another_failure(httpx2_mock, clock, outcome):
+    route = httpx2_mock.post(f"{BASE_URL}/v1/redact").mock(side_effect=[outcome])
+
+    with pytest.raises((KawaError, httpx2.TransportError)):
+        await make_client().redact(transcript_text="Tay Wei Ming")
+
+    assert route.call_count == 1
+    assert clock["sleeps"] == []

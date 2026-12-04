@@ -141,6 +141,20 @@ class _PollSchedule:
         return self._fit_to_deadline(wait)
 
 
+# How long `redact()` keeps retrying a 503 REDACTION_BUSY, which comes with no
+# Retry-After header.
+REDACTION_BUSY_TIMEOUT_SECONDS = 60.0
+
+
+def _redaction_busy_schedule() -> _PollSchedule:
+    """`redact()`'s retries: 1 s at first, growing to 15 s, for up to a minute."""
+    return _PollSchedule(1.0, None, REDACTION_BUSY_TIMEOUT_SECONDS, None)
+
+
+def _is_redaction_busy(exc: Exception) -> bool:
+    return isinstance(exc, KawaError) and exc.code == "REDACTION_BUSY"
+
+
 class _UploadForm(BaseModel):
     url: str
     fields: dict[str, str]

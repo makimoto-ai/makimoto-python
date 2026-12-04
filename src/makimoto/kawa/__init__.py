@@ -12,6 +12,8 @@ submit a recording, poll until done, read the transcript.
                                              returns job_id
     POST   /v1/tag                       -> tag a succeeded transcription,
                                              returns job_id
+    POST   /v1/redact                    -> replace the personal data in a
+                                             transcript, answers at once
 
 A summary or tags job is fetched/polled the same way as a transcription,
 through its own ``job_id``.
@@ -51,6 +53,8 @@ from .models import (
     AudioBearerAuth,
     Job,
     JobError,
+    RedactedEntity,
+    RedactionResult,
     Segment,
     SummaryResult,
     TagsResult,
@@ -70,6 +74,8 @@ __all__ = [
     "KawaError",
     "KawaTimeoutError",
     "KawaValidationError",
+    "RedactedEntity",
+    "RedactionResult",
     "Segment",
     "SummaryResult",
     "TagsResult",

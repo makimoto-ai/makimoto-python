@@ -356,3 +356,71 @@ class TranscriptionPage(BaseModel):
 
     transcriptions: list[Job] = Field(default_factory=list)
     next_cursor: str | None = None
+
+
+class RedactedEntity(BaseModel):
+    """One item of personal data that `KawaClient.redact()` replaced. Frozen.
+
+    ``start`` and ``end`` count UTF-16 code units, as JavaScript string
+    indices do, not Python ``str`` indices. The two agree up to the first
+    character outside the Basic Multilingual Plane, such as an emoji, which
+    is one Python character but two UTF-16 units. To read the item from the
+    text you sent as ``transcript_text``::
+
+        units = text.encode("utf-16-le")
+        value = units[2 * entity.start : 2 * entity.end].decode("utf-16-le")
+
+    For a ``transcription_job_id``, the positions index the text the API
+    builds from the transcription's segments, which `redact()` doesn't
+    return.
+
+    Attributes:
+        type (str): What was found: ``"PERSON"``, ``"PHONE"``, ``"NRIC"`` (a
+            Singapore NRIC or FIN), ``"EMAIL"``, ``"CARD"`` or
+            ``"LOCATION"``. More types may be added.
+        start (int): Where the item starts in the original transcript, in
+            UTF-16 code units.
+        end (int): Where the item ends, exclusive, in UTF-16 code units.
+        score (float): Detection confidence, from 0 to 1.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    start: int
+    end: int
+    score: float
+
+
+class RedactionResult(BaseModel):
+    """What `KawaClient.redact()` returns. Frozen.
+
+    The original values never come back, only their positions in
+    ``entities``. ``redacted_text`` may still hold personal data the
+    detector missed.
+
+    Attributes:
+        redaction_id (str): The API's record of this call. Not a job, so
+            `KawaClient.get_job()` doesn't know it.
+        trace_id (str | None): W3C trace id of the request, for support;
+            `None` when tracing is off.
+        redacted_text (str): The transcript with each item replaced by its
+            type in brackets, such as ``[PERSON]``. Overlapping items share
+            one placeholder, so no part of either shows.
+        entities (list[RedactedEntity]): What was replaced, in order, with
+            its position in the original transcript. See `RedactedEntity`
+            for the units.
+        segments (list[Segment]): Only for a ``transcription_job_id``: the
+            transcription's segments, redacted, in time order, each with the
+            time it was spoken. A segment with no speaker alias gets
+            ``"Speaker <speaker_id>"``, the label ``redacted_text`` gives its
+            line. Empty for ``transcript_text``.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    redaction_id: str
+    trace_id: str | None = None
+    redacted_text: str
+    entities: list[RedactedEntity]
+    segments: list[Segment] = Field(default_factory=list)
