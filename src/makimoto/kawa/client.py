@@ -23,7 +23,15 @@ from ._base import (
     _Upload,
 )
 from .exceptions import KawaError, KawaTimeoutError, error_from_response
-from .models import AudioAuth, Job, RedactionResult, TranscriptionPage
+from .models import (
+    AudioAuth,
+    Job,
+    RedactionDetail,
+    RedactionPage,
+    RedactionRecord,
+    RedactionResult,
+    TranscriptionPage,
+)
 
 # Raw request/response logging already comes from httpx2's own "httpx2"
 # logger (enable it directly if that's all you need). This logger is only
@@ -591,7 +599,8 @@ class KawaClient(_BaseKawaClient):
         The API records each call, failed ones included, except a 500 and
         the 413 above. Each busy answer is recorded as a failed call. A
         call's ``redaction_id`` is in its result, or in
-        ``details.redaction_id`` of a failed call's error body.
+        ``details.redaction_id`` of a failed call's error body. Read the
+        records with `list_redactions()` and `get_redaction()`.
 
         Args:
             transcription_job_id (str | None): One of the caller's own
@@ -631,6 +640,108 @@ class KawaClient(_BaseKawaClient):
             retryable=_is_redaction_busy,
         )
         return self._parse(RedactionResult, response)
+
+    def list_redactions(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        status: str | None = None,
+        source: str | None = None,
+        created_after: str | None = None,
+        redaction_id: str | None = None,
+    ) -> RedactionPage:
+        """GET /v1/redactions - one page of the account's redaction records.
+
+        Each `redact()` call leaves a record, and so does each redaction in
+        the dashboard. Records come most recent first, without the redacted
+        output, which `get_redaction()` returns. Keyset-paginated like
+        `list_jobs()`: ``limit`` defaults to 10 server-side and is capped
+        at 100, and ``cursor=page.next_cursor`` fetches the next page.
+        ``status`` (``"succeeded"`` or ``"failed"``), ``source`` (``"text"``
+        or ``"transcription"``), ``created_after`` (an ISO 8601 timestamp)
+        and ``redaction_id`` (a UUID) are optional filters, composed with
+        AND. Each argument is passed straight through as a query parameter,
+        so an invalid value raises `KawaError` from the API.
+        """
+        params = {
+            "limit": limit,
+            "cursor": cursor,
+            "status": status,
+            "source": source,
+            "created_after": created_after,
+            "redaction_id": redaction_id,
+        }
+        query = {k: v for k, v in params.items() if v is not None}
+        body = self._request("GET", "/v1/redactions", params=query)
+        return self._parse(RedactionPage, body)
+
+    def iter_redactions(
+        self,
+        *,
+        page_size: int | None = None,
+        status: str | None = None,
+        source: str | None = None,
+        created_after: str | None = None,
+        redaction_id: str | None = None,
+    ) -> Iterator[RedactionRecord]:
+        """Yield every matching redaction record, fetching further pages.
+
+        A wrapper around `list_redactions()`. ``page_size`` sets each
+        request's ``limit``, not how many records this yields. The filters
+        are `list_redactions()`'s, sent with every page's request.
+        """
+        cursor: str | None = None
+        while True:
+            page = self.list_redactions(
+                limit=page_size,
+                cursor=cursor,
+                status=status,
+                source=source,
+                created_after=created_after,
+                redaction_id=redaction_id,
+            )
+            yield from page.redactions
+            if page.next_cursor is None:
+                return
+            cursor = page.next_cursor
+
+    def get_redaction(self, redaction_id: str) -> RedactionDetail:
+        """GET /v1/redactions/{redaction_id} - one record, with its redacted output.
+
+        ``redacted_text`` and ``redacted_segments`` are `None` for a failed
+        call, and once the output has been deleted at the end of retention,
+        when ``content_expired`` is `True`.
+
+        Args:
+            redaction_id (str): The record's identifier.
+
+        Returns:
+            RedactionDetail: The record and its redacted output.
+
+        Raises:
+            KawaError: If the API returns a non-2xx response, such as a 404
+                with code ``REDACTION_NOT_FOUND`` for a deleted record.
+            KawaValidationError: If the response doesn't match
+                `RedactionDetail`'s shape.
+        """
+        body = self._request("GET", f"/v1/redactions/{redaction_id}")
+        return self._parse(RedactionDetail, body)
+
+    def delete_redaction(self, redaction_id: str) -> None:
+        """DELETE /v1/redactions/{redaction_id} - delete a record and its output.
+
+        The API answers 202. The record then leaves `list_redactions()`, and
+        `get_redaction()` or a second delete raises a 404.
+
+        Args:
+            redaction_id (str): The record's identifier.
+
+        Raises:
+            KawaError: If the API returns a non-2xx response, such as a 404
+                with code ``REDACTION_NOT_FOUND``.
+        """
+        self._request("DELETE", f"/v1/redactions/{redaction_id}")
 
     def poll(
         self,

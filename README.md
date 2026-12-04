@@ -164,6 +164,14 @@ for entity in result.entities:
 
 Pass a succeeded transcription's `job_id` instead, as `client.redact(job.job_id)`, to get its redacted segments in `result.segments` too. Entity positions count UTF-16 code units, so they differ from Python string indices after an emoji. The `kawa.RedactedEntity` docstring shows how to convert them. While detection is at capacity, the API answers 503 `REDACTION_BUSY` and `redact()` retries for up to a minute. It retries no other error.
 
+The API keeps a record of each call, failed ones included. List the records, read one with its redacted output, or delete one:
+
+```python
+page = client.list_redactions(status="failed")
+detail = client.get_redaction(result.redaction_id)
+client.delete_redaction(result.redaction_id)
+```
+
 ## Async
 
 `AsyncKawaClient` mirrors `KawaClient` method-for-method (`async def` instead, backed by `httpx2.AsyncClient`). Use it inside an existing event loop, an async web app, an async worker, instead of blocking it with sync I/O:
@@ -183,7 +191,7 @@ async def main():
 asyncio.run(main())
 ```
 
-`poll()` and `iter_jobs()` are async generators, iterate with `async for`:
+`poll()`, `iter_jobs()` and `iter_redactions()` are async generators, iterate with `async for`:
 
 ```python
 async for update in client.poll(job.job_id):

@@ -400,7 +400,8 @@ class RedactionResult(BaseModel):
     detector missed.
 
     Attributes:
-        redaction_id (str): The API's record of this call. Not a job, so
+        redaction_id (str): Identifies the API's record of this call, for
+            `KawaClient.get_redaction()`. Not a job, so
             `KawaClient.get_job()` doesn't know it.
         trace_id (str | None): W3C trace id of the request, for support;
             `None` when tracing is off.
@@ -424,3 +425,100 @@ class RedactionResult(BaseModel):
     redacted_text: str
     entities: list[RedactedEntity]
     segments: list[Segment] = Field(default_factory=list)
+
+
+class RedactionRecord(BaseModel):
+    """The API's record of one `KawaClient.redact()` call, as
+    `KawaClient.list_redactions()` lists it. Frozen.
+
+    The API records each call, failed ones included, except a 500 and a 413
+    refused before it reached the API. The original text is never stored.
+    The redacted output is kept, and `KawaClient.get_redaction()` returns
+    it, until 90 days after the call (for a transcription, 90 days after
+    its upload) or until the transcription it came from is deleted. The
+    record itself stays.
+
+    Attributes:
+        redaction_id (str): The call's identifier, from
+            `RedactionResult.redaction_id` or, for a failed call, from
+            ``details.redaction_id`` in its error body.
+        source (str | None): ``"text"`` for ``transcript_text``,
+            ``"transcription"`` for a ``transcription_job_id``. `None` when
+            the request was rejected before its source was known.
+        transcription_job_id (str | None): The transcription redacted, when
+            ``source`` is ``"transcription"``.
+        status (str): ``"succeeded"`` or ``"failed"``.
+        chars (int | None): Length of the text scanned, in UTF-16 code
+            units. `None` when the call failed before there was text.
+        entity_counts (dict[str, int] | None): How many items of each type
+            were found, such as ``{"PERSON": 3, "NRIC": 1}``. `None` for a
+            failed call.
+        content_expired (bool): `True` once the redacted output has been
+            deleted, at the end of retention or with the transcription it
+            came from. `RedactionDetail`'s ``redacted_text`` and
+            ``redacted_segments`` are then `None`.
+        error (JobError | None): The error the call was answered with, when
+            ``status`` is ``"failed"``. Its ``provider_error`` is always
+            `None`.
+        duration_ms (int | None): How long the call took, in milliseconds.
+        request_id (str | None): The call's ``requestId``, as in its
+            response.
+        trace_id (str | None): W3C trace id of the call's request; `None`
+            when tracing was off.
+        created_at (str | None): When the call was made, as an ISO 8601
+            timestamp.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    redaction_id: str
+    source: str | None = None
+    transcription_job_id: str | None = None
+    status: str
+    chars: int | None = None
+    entity_counts: dict[str, int] | None = None
+    content_expired: bool = False
+    error: JobError | None = None
+    duration_ms: int | None = None
+    request_id: str | None = None
+    trace_id: str | None = None
+    created_at: str | None = None
+
+
+class RedactionDetail(RedactionRecord):
+    """One redaction record with its redacted output, from
+    `KawaClient.get_redaction()`. Frozen.
+
+    Attributes:
+        redacted_text (str | None): The redacted output, as `redact()`
+            returned it. It may still hold personal data the detector
+            missed. `None` for a failed call and once ``content_expired``.
+        redacted_segments (list[Segment] | None): The redacted segments, for
+            a call on a transcription. `None` for a ``transcript_text`` call,
+            a failed call, and once ``content_expired``.
+    """
+
+    redacted_text: str | None = None
+    redacted_segments: list[Segment] | None = None
+
+
+class RedactionPage(BaseModel):
+    """One page of `KawaClient.list_redactions()`. Frozen.
+
+    ``next_cursor`` is ``None`` once there's nothing left; pass it back as
+    ``list_redactions(cursor=page.next_cursor)`` to fetch the next page.
+
+    Attributes:
+        redactions (list[RedactionRecord]): This page's records, most recent
+            first. They leave out the redacted output, which
+            `KawaClient.get_redaction()` returns.
+        next_cursor (str | None): The cursor for the next page.
+        total (int | None): How many records match the filters, across
+            every page.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    redactions: list[RedactionRecord] = Field(default_factory=list)
+    next_cursor: str | None = None
+    total: int | None = None

@@ -14,6 +14,9 @@ submit a recording, poll until done, read the transcript.
                                              returns job_id
     POST   /v1/redact                    -> replace the personal data in a
                                              transcript, answers at once
+    GET    /v1/redactions                -> list redaction records
+    GET    /v1/redactions/{redaction_id} -> one record, with its redacted output
+    DELETE /v1/redactions/{redaction_id} -> delete a record
 
 A summary or tags job is fetched/polled the same way as a transcription,
 through its own ``job_id``.
@@ -54,6 +57,9 @@ from .models import (
     Job,
     JobError,
     RedactedEntity,
+    RedactionDetail,
+    RedactionPage,
+    RedactionRecord,
     RedactionResult,
     Segment,
     SummaryResult,
@@ -75,6 +81,9 @@ __all__ = [
     "KawaTimeoutError",
     "KawaValidationError",
     "RedactedEntity",
+    "RedactionDetail",
+    "RedactionPage",
+    "RedactionRecord",
     "RedactionResult",
     "Segment",
     "SummaryResult",

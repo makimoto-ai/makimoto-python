@@ -67,6 +67,21 @@
       show_root_heading: true
       heading_level: 3
 
+::: makimoto.kawa.RedactionRecord
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: makimoto.kawa.RedactionDetail
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: makimoto.kawa.RedactionPage
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: makimoto.kawa.AudioBasicAuth
     options:
       show_root_heading: true
