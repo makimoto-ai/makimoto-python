@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from time import sleep
@@ -310,38 +311,51 @@ class KawaClient(_BaseKawaClient):
             KawaValidationError: If the response doesn't match `Job`'s shape.
         """
         path = Path(file_path)
-        mime = self._content_type(path)
+        upload_id = self._upload_if_large(path)
+        return self._submit(path, upload_id, language, metadata, idempotency_key)
+
+    def _submit(
+        self,
+        path: Path,
+        upload_id: str | None,
+        language: str | None,
+        metadata: dict[str, Any] | None,
+        idempotency_key: str | None,
+    ) -> Job:
+        """POST /v1/transcriptions with the file itself, or with its upload_id."""
         headers = self._idempotency_header(idempotency_key)
-        if path.stat().st_size <= MULTIPART_MAX_BYTES:
+        if upload_id is None:
             with path.open("rb") as handle:
                 body = self._request(
                     "POST",
                     "/v1/transcriptions",
                     headers=headers,
-                    files={"file": (path.name, handle, mime)},
+                    files={"file": (path.name, handle, self._content_type(path))},
                     data=self._multipart_fields(language, metadata),
                     timeout=120.0,
                 )
-            return self._parse(Job, body)
-
-        upload_id = self._upload(path, mime)
-        body = self._request(
-            "POST",
-            "/v1/transcriptions",
-            headers=headers,
-            json=self._json_job_body(
-                upload_id=upload_id, language=language, metadata=metadata
-            ),
-        )
+        else:
+            body = self._request(
+                "POST",
+                "/v1/transcriptions",
+                headers=headers,
+                json=self._json_job_body(
+                    upload_id=upload_id, language=language, metadata=metadata
+                ),
+            )
         return self._parse(Job, body)
 
-    def _upload(self, path: Path, mime: str) -> str:
-        """Send `path` to storage with a presigned form; return its upload_id.
+    def _upload_if_large(self, path: Path) -> str | None:
+        """Send a file over 4 MB to storage with a presigned form; return its
+        upload_id, or ``None`` for a smaller file, which goes in the request.
 
         Storage gets its own bare client, not `self._session`: the signed form is
         its only credential, and a session's default headers (an API key, say)
         must not reach it.
         """
+        if path.stat().st_size <= MULTIPART_MAX_BYTES:
+            return None
+        mime = self._content_type(path)
         upload = self._parse(
             _Upload,
             self._request(
@@ -623,6 +637,7 @@ class KawaClient(_BaseKawaClient):
         *,
         language: str | None = None,
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
         interval: float = 2.0,
         max_interval: float | None = None,
         timeout: float | None = POLL_TIMEOUT_SECONDS,
@@ -640,19 +655,28 @@ class KawaClient(_BaseKawaClient):
         the default time limit is 20 minutes. See `poll()` for how the wait
         between checks grows and which errors are retried.
 
+        The submission is retried after the same errors as a check, except a
+        429 with code ``QUOTA_EXCEEDED``. Every attempt sends the same
+        ``idempotency_key`` and, for a file over 4 MB, the same upload, so a
+        retry after a lost response can't create a second job. Submission
+        retries and checks share one ``timeout`` and one ``max_attempts``.
+
         Args:
             file_path (str | Path): Path to the MP3, WAV, M4A or FLAC file to upload.
             language (str | None): Optional language hint for transcription.
             metadata (dict[str, Any] | None): Optional metadata to attach to
                 the job.
+            idempotency_key (str | None): Sent with every submission attempt,
+                as for `create_transcription()`. Defaults to a new UUID for
+                each call.
             interval (float): Seconds to wait before the second check.
             max_interval (float | None): Longest wait between checks, in
                 seconds. Defaults to 15, or to ``interval`` (a fixed wait)
                 when ``max_attempts`` is given.
-            timeout (float | None): Seconds to keep polling, or ``None`` for
-                no time limit. Defaults to 20 minutes.
-            max_attempts (int | None): Maximum number of checks, or ``None``
-                for no limit.
+            timeout (float | None): Seconds to keep submitting and polling, or
+                ``None`` for no time limit. Defaults to 20 minutes.
+            max_attempts (int | None): Maximum number of checks, failed
+                submissions included, or ``None`` for no limit.
 
         Returns:
             Job: The job in its terminal state (``succeeded`` or ``failed``).
@@ -663,20 +687,32 @@ class KawaClient(_BaseKawaClient):
                 time limit. It carries the ``job_id``, so the job can be
                 picked up again with ``poll()``.
             KawaError: If the API returns an error that isn't worth retrying,
-                such as a 400, 401 or 404.
+                such as a 400, 401, 404 or ``QUOTA_EXCEEDED`` 429, or if the
+                submission still fails with a temporary error at the time
+                limit, when there is no job to pick up.
             KawaValidationError: If a response doesn't match `Job`'s shape.
+            httpx2.TransportError: If the submission still fails with a
+                network error at the time limit.
         """
-        job = self.create_transcription(file_path, language=language, metadata=metadata)
+        key = str(uuid.uuid4()) if idempotency_key is None else idempotency_key
+        schedule = _PollSchedule(interval, max_interval, timeout, max_attempts)
+        path = Path(file_path)
+        # A retry reuses the upload: each new one stays open for a day, and
+        # the API refuses more than 20 open at once.
+        upload_id = self._retrying(
+            lambda: self._upload_if_large(path),
+            schedule,
+            "transcribe() retrying its upload",
+        )
+        job = self._retrying(
+            lambda: self._submit(path, upload_id, language, metadata, key),
+            schedule,
+            "transcribe() retrying its submission",
+        )
         started = _base._now()
         final = job
         try:
-            for update in self.poll(
-                job.job_id,
-                interval=interval,
-                max_interval=max_interval,
-                timeout=timeout,
-                max_attempts=max_attempts,
-            ):
+            for update in self._poll(job.job_id, schedule):
                 final = update
         except (KawaError, httpx2.TransportError) as exc:
             if not _is_transient(exc):

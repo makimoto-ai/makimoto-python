@@ -51,13 +51,19 @@ def _retry_after_seconds(headers: dict[str, str]) -> float | None:
 
 
 _TRANSIENT_STATUSES = frozenset({429, 500, 502, 503, 504})
+# A QUOTA_EXCEEDED 429 creates no job, and the quota won't free up by waiting.
+_NEVER_RETRIED_CODES = frozenset({"QUOTA_EXCEEDED"})
 
 
 def _is_transient(exc: Exception) -> bool:
-    """A network error, 429 or gateway-type 5xx: worth retrying ``get_job``."""
+    """A network error, 429 or gateway-type 5xx: worth retrying the request."""
     if isinstance(exc, httpx2.TransportError):
         return True
-    return isinstance(exc, KawaError) and exc.status_code in _TRANSIENT_STATUSES
+    return (
+        isinstance(exc, KawaError)
+        and exc.status_code in _TRANSIENT_STATUSES
+        and exc.code not in _NEVER_RETRIED_CODES
+    )
 
 
 class _PollSchedule:
@@ -70,6 +76,9 @@ class _PollSchedule:
     ``max_attempts`` for a fixed wait still gets one. ``timeout`` (seconds,
     or ``None`` for no limit) and ``max_attempts`` (or ``None``) both end
     the loop, whichever comes first.
+
+    `transcribe()` retries its submission on the same schedule as its
+    checks, so the two spend one ``timeout`` and one ``max_attempts``.
     """
 
     def __init__(
