@@ -38,7 +38,12 @@ Or, inside an existing event loop, `AsyncKawaClient` instead:
 
 from .async_client import AsyncKawaClient
 from .client import DEFAULT_API_URL, KawaClient
-from .exceptions import KawaError, KawaTimeoutError, KawaValidationError
+from .exceptions import (
+    KawaError,
+    KawaTimeoutError,
+    KawaValidationError,
+    TranscriptionExpiredError,
+)
 from .models import (
     TERMINAL_STATUSES,
     Job,
@@ -64,5 +69,6 @@ __all__ = [
     "SummaryResult",
     "TagsResult",
     "TranscriptResult",
+    "TranscriptionExpiredError",
     "TranscriptionPage",
 ]

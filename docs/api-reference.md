@@ -69,6 +69,11 @@
       show_root_heading: true
       heading_level: 3
 
+::: makimoto.kawa.TranscriptionExpiredError
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ::: makimoto.kawa.KawaTimeoutError
     options:
       show_root_heading: true
