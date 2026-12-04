@@ -976,6 +976,96 @@ async def test_storage_error_message_is_unescaped(httpx2_mock, tmp_path):
         )
 
 
+# -- idempotency_key: a submission that's safe to repeat ----------------------------- #
+
+
+async def test_a_direct_upload_sends_the_idempotency_key(httpx2_mock, tmp_path):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+
+    await make_client().create_transcription(
+        audio_of_size(tmp_path, 16), idempotency_key="key-1"
+    )
+
+    assert create.calls.last.request.headers["idempotency-key"] == "key-1"
+
+
+async def test_a_presigned_upload_sends_the_idempotency_key_only_to_create_the_job(
+    httpx2_mock, tmp_path
+):
+    uploads, storage = mock_upload(httpx2_mock)
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+
+    await make_client().create_transcription(
+        audio_of_size(tmp_path, MULTIPART_MAX_BYTES + 1), idempotency_key="key-1"
+    )
+
+    assert create.calls.last.request.headers["idempotency-key"] == "key-1"
+    assert "idempotency-key" not in uploads.calls.last.request.headers
+    assert "idempotency-key" not in storage.calls.last.request.headers
+
+
+async def test_create_transcription_from_url_sends_the_idempotency_key(httpx2_mock):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+
+    await make_client().create_transcription_from_url(
+        AUDIO_URL, idempotency_key="key-1"
+    )
+
+    assert create.calls.last.request.headers["idempotency-key"] == "key-1"
+
+
+@pytest.mark.parametrize(
+    "size", [16, MULTIPART_MAX_BYTES + 1], ids=["direct", "presigned"]
+)
+async def test_create_transcription_sends_no_idempotency_key_unless_given(
+    httpx2_mock, tmp_path, size
+):
+    if size > MULTIPART_MAX_BYTES:
+        mock_upload(httpx2_mock)
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+
+    await make_client().create_transcription(audio_of_size(tmp_path, size))
+
+    assert "idempotency-key" not in create.calls.last.request.headers
+
+
+async def test_create_transcription_from_url_sends_no_idempotency_key_unless_given(
+    httpx2_mock,
+):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+
+    await make_client().create_transcription_from_url(AUDIO_URL)
+
+    assert "idempotency-key" not in create.calls.last.request.headers
+
+
+async def test_a_repeated_idempotency_key_returns_the_first_job_with_a_200(
+    httpx2_mock, tmp_path
+):
+    first_job = {**QUEUED, "job_id": "first-job", "status": "failed"}
+    httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(200, json=first_job)
+    )
+    client = make_client()
+
+    job = await client.create_transcription(
+        audio_of_size(tmp_path, 16), idempotency_key="key-1"
+    )
+
+    assert (job.job_id, job.status) == ("first-job", "failed")
+    assert client.last_status == 200
+
+
 # -- poll: time limit, backoff and temporary errors ---------------------------------- #
 
 
@@ -1093,3 +1183,202 @@ async def test_poll_keeps_the_backoff_when_retry_after_is_zero(httpx2_mock, cloc
 async def test_poll_makes_no_checks_when_max_attempts_is_zero(httpx2_mock, clock):
     # No route is mocked, so any request would fail the test.
     assert [job async for job in make_client().poll("abc", max_attempts=0)] == []
+
+
+# -- transcribe: the submission is retried under one idempotency key ----------------- #
+
+TOO_MANY_JOBS = {"error": {"code": "TOO_MANY_JOBS", "message": "Too many jobs."}}
+QUOTA_EXCEEDED = {"error": {"code": "QUOTA_EXCEEDED", "message": "Quota exceeded."}}
+INVALID_KEY = {"error": {"code": "INVALID_IDEMPOTENCY_KEY", "message": "Bad key."}}
+
+
+def accepted():
+    return httpx.Response(202, json={"job_id": "abc", "status": "queued"})
+
+
+def processing():
+    return httpx.Response(200, json={"job_id": "abc", "status": "processing"})
+
+
+def succeeded():
+    return httpx.Response(200, json={"job_id": "abc", "status": "succeeded"})
+
+
+def keys_sent(route):
+    return [call.request.headers.get("idempotency-key") for call in route.calls]
+
+
+async def test_transcribe_retries_its_submission_under_one_generated_key(
+    httpx2_mock, clock, tmp_path
+):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        side_effect=[
+            httpx2.ReadTimeout("response lost"),
+            httpx.Response(503, json={}),
+            accepted(),
+        ]
+    )
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(return_value=succeeded())
+
+    job = await make_client().transcribe(audio_of_size(tmp_path, 16))
+
+    assert job.status == "succeeded"
+    first, *retries = keys_sent(create)
+    assert first
+    assert retries == [first, first]
+
+
+async def test_transcribe_generates_a_new_key_for_each_call(
+    httpx2_mock, clock, tmp_path
+):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=accepted()
+    )
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(return_value=succeeded())
+    client = make_client()
+
+    await client.transcribe(audio_of_size(tmp_path, 16))
+    await client.transcribe(audio_of_size(tmp_path, 16))
+
+    first, second = keys_sent(create)
+    assert first != second
+
+
+async def test_transcribe_sends_the_callers_idempotency_key(
+    httpx2_mock, clock, tmp_path
+):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        side_effect=[httpx.Response(503, json={}), accepted()]
+    )
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(return_value=succeeded())
+
+    await make_client().transcribe(
+        audio_of_size(tmp_path, 16), idempotency_key="my-key"
+    )
+
+    assert keys_sent(create) == ["my-key", "my-key"]
+
+
+async def test_transcribe_retries_a_too_many_jobs_429_after_its_retry_after(
+    httpx2_mock, clock, tmp_path
+):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "30"}, json=TOO_MANY_JOBS),
+            accepted(),
+        ]
+    )
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(return_value=succeeded())
+
+    job = await make_client().transcribe(audio_of_size(tmp_path, 16))
+
+    assert job.status == "succeeded"
+    assert create.call_count == 2
+    assert clock["sleeps"] == [30]
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [(429, QUOTA_EXCEEDED), (400, INVALID_KEY)],
+    ids=["quota-exceeded", "bad-request"],
+)
+async def test_transcribe_does_not_retry_a_submission_that_cannot_succeed(
+    httpx2_mock, clock, tmp_path, status, body
+):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(status, json=body)
+    )
+
+    with pytest.raises(KawaError) as raised:
+        await make_client().transcribe(audio_of_size(tmp_path, 16))
+
+    assert raised.value.code == body["error"]["code"]
+    assert create.call_count == 1
+    assert clock["sleeps"] == []
+
+
+async def test_transcribe_spends_one_time_limit_on_submitting_and_polling(
+    httpx2_mock, clock, tmp_path
+):
+    httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        side_effect=[
+            httpx.Response(503, json={}),
+            httpx.Response(503, json={}),
+            accepted(),
+        ]
+    )
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(return_value=processing())
+
+    with pytest.raises(KawaTimeoutError) as raised:
+        await make_client().transcribe(audio_of_size(tmp_path, 16), timeout=10)
+
+    assert raised.value.job_id == "abc"
+    assert clock["now"] == 10
+
+
+async def test_transcribe_counts_failed_submissions_towards_max_attempts(
+    httpx2_mock, clock, tmp_path
+):
+    httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        side_effect=[httpx.Response(503, json={}), accepted()]
+    )
+    checks = httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(
+        return_value=processing()
+    )
+
+    with pytest.raises(KawaTimeoutError):
+        await make_client().transcribe(audio_of_size(tmp_path, 16), max_attempts=3)
+
+    assert checks.call_count == 2
+
+
+async def test_transcribe_raises_a_submission_error_that_outlasts_the_time_limit(
+    httpx2_mock, clock, tmp_path
+):
+    httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(503, json={})
+    )
+
+    with pytest.raises(KawaError) as raised:
+        await make_client().transcribe(audio_of_size(tmp_path, 16), timeout=10)
+
+    assert raised.value.status_code == 503
+    assert clock["now"] == 10
+
+
+async def test_transcribe_retries_a_large_files_submission_without_uploading_it_again(
+    httpx2_mock, clock, tmp_path
+):
+    uploads, storage = mock_upload(httpx2_mock)
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "30"}, json=TOO_MANY_JOBS),
+            accepted(),
+        ]
+    )
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(return_value=succeeded())
+
+    job = await make_client().transcribe(
+        audio_of_size(tmp_path, MULTIPART_MAX_BYTES + 1)
+    )
+
+    assert job.status == "succeeded"
+    assert (uploads.call_count, storage.call_count, create.call_count) == (1, 1, 2)
+
+
+async def test_transcribe_retries_an_upload_that_fails_to_start(
+    httpx2_mock, clock, tmp_path
+):
+    uploads = httpx2_mock.post(f"{BASE_URL}/v1/uploads").mock(
+        side_effect=[httpx.Response(503, json={}), httpx.Response(201, json=UPLOAD)]
+    )
+    httpx2_mock.post(STORAGE_URL).mock(return_value=httpx.Response(204))
+    httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(return_value=accepted())
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(return_value=succeeded())
+
+    job = await make_client().transcribe(
+        audio_of_size(tmp_path, MULTIPART_MAX_BYTES + 1)
+    )
+
+    assert job.status == "succeeded"
+    assert uploads.call_count == 2
