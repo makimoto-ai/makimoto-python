@@ -4,7 +4,8 @@ Read this top to bottom to learn the HTTP contract: authenticate, list jobs,
 submit a recording, poll until done, read the transcript.
 
     GET    /v1/transcriptions            -> list jobs
-    POST   /v1/transcriptions            -> submit audio (multipart), returns job_id
+    POST   /v1/transcriptions            -> submit audio (a file, or an HTTPS link),
+                                             returns job_id
     GET    /v1/transcriptions/{job_id}   -> job status + result when succeeded
     DELETE /v1/transcriptions/{job_id}   -> remove a job (where supported)
     POST   /v1/summarize                 -> summarise a succeeded transcription,
@@ -46,6 +47,8 @@ from .exceptions import (
 )
 from .models import (
     TERMINAL_STATUSES,
+    AudioBasicAuth,
+    AudioBearerAuth,
     Job,
     JobError,
     Segment,
@@ -59,6 +62,8 @@ __all__ = [
     "DEFAULT_API_URL",
     "TERMINAL_STATUSES",
     "AsyncKawaClient",
+    "AudioBasicAuth",
+    "AudioBearerAuth",
     "Job",
     "JobError",
     "KawaClient",

@@ -9,6 +9,8 @@ import httpx2
 import pytest
 
 from makimoto.kawa import (
+    AudioBasicAuth,
+    AudioBearerAuth,
     KawaClient,
     KawaError,
     KawaTimeoutError,
@@ -540,6 +542,101 @@ def test_create_transcription_actually_sends_language_and_metadata(
     assert "\r\n\r\nen\r\n" in sent
     assert 'name="metadata"' in sent
     assert '{"source":"test"}' in sent
+
+
+# -- create_transcription_from_url ------------------------------------------------- #
+
+AUDIO_URL = "https://files.example.com/calls/call-42.mp3"
+QUEUED = {
+    "job_id": "new-job",
+    "status": "queued",
+    "received_at": "2026-12-04T09:00:00.000Z",
+}
+INVALID_AUDIO_URL = {
+    "error": {
+        "code": "INVALID_AUDIO_URL",
+        "message": "audio_url must use https.",
+        "details": {"reason": "not_https"},
+    },
+    "requestId": "req-1",
+}
+URL_BODIES = pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({}, {"audio_url": AUDIO_URL}),
+        (
+            {"audio_auth": AudioBasicAuth(username="ops", password="s3cret")},
+            {
+                "audio_url": AUDIO_URL,
+                "audio_auth": {
+                    "type": "basic",
+                    "username": "ops",
+                    "password": "s3cret",
+                },
+            },
+        ),
+        (
+            {"audio_auth": AudioBearerAuth(token="tok-123")},
+            {
+                "audio_url": AUDIO_URL,
+                "audio_auth": {"type": "bearer", "token": "tok-123"},
+            },
+        ),
+        (
+            {"language": " en ", "metadata": {"call_id": "abc-123"}},
+            {
+                "audio_url": AUDIO_URL,
+                "language": "en",
+                "metadata": {"call_id": "abc-123"},
+            },
+        ),
+    ],
+    ids=["url-only", "basic-auth", "bearer-auth", "language-and-metadata"],
+)
+
+
+@URL_BODIES
+def test_create_transcription_from_url_sends_the_link_as_json(
+    httpx2_mock, kwargs, expected
+):
+    route = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+    make_client().create_transcription_from_url(AUDIO_URL, **kwargs)
+    request = route.calls.last.request
+    assert request.headers["content-type"] == "application/json"
+    assert json.loads(request.content) == expected
+
+
+def test_create_transcription_from_url_returns_the_queued_job(httpx2_mock):
+    httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json=QUEUED)
+    )
+    job = make_client().create_transcription_from_url(AUDIO_URL)
+    assert job.job_id == "new-job"
+    assert job.status == "queued"
+    assert job.received_at == "2026-12-04T09:00:00.000Z"
+
+
+def test_create_transcription_from_url_raises_for_a_link_the_api_refuses(
+    httpx2_mock,
+):
+    httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(400, json=INVALID_AUDIO_URL)
+    )
+    with pytest.raises(KawaError) as exc_info:
+        make_client().create_transcription_from_url("http://files.example.com/a.mp3")
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.code == "INVALID_AUDIO_URL"
+
+
+def test_audio_auth_keeps_its_secret_out_of_repr_and_str():
+    basic = AudioBasicAuth(username="ops", password="s3cret")
+    bearer = AudioBearerAuth(token="tok-123")
+    for text in (repr(basic), str(basic), repr(bearer), str(bearer)):
+        assert "s3cret" not in text
+        assert "tok-123" not in text
+    assert "ops" in repr(basic)
 
 
 # -- delete_job ------------------------------------------------------------ #
