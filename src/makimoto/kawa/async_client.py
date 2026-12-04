@@ -3,9 +3,9 @@ from __future__ import annotations
 import logging
 import os
 from asyncio import sleep
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import httpx2
 
@@ -28,6 +28,8 @@ from .models import AudioAuth, Job, TranscriptionPage
 # propagation.
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+
+_T = TypeVar("_T")
 
 
 class AsyncKawaClient(_BaseKawaClient):
@@ -150,6 +152,23 @@ class AsyncKawaClient(_BaseKawaClient):
                 response.status_code, body, self.last_url, dict(response.headers)
             )
         return body
+
+    async def _retrying(
+        self, call: Callable[[], Awaitable[_T]], schedule: _PollSchedule, label: str
+    ) -> _T:
+        """Await `call`, retrying a temporary failure until `schedule` says stop.
+
+        Logs each retry at INFO as ``"<label> in <wait> s after: <error>"``.
+        """
+        while True:
+            try:
+                return await call()
+            except (KawaError, httpx2.TransportError) as exc:
+                wait = schedule.after_error(exc)
+                if wait is None:
+                    raise
+                logger.info("%s in %.0f s after: %r", label, wait, exc)
+                await sleep(wait)
 
     # -- endpoints ---------------------------------------------------------- #
 
@@ -531,22 +550,19 @@ class AsyncKawaClient(_BaseKawaClient):
             httpx2.TransportError: If a network error is still failing at
                 the time limit.
         """
-        if max_attempts is not None and max_attempts <= 0:
-            return
         schedule = _PollSchedule(interval, max_interval, timeout, max_attempts)
+        async for job in self._poll(job_id, schedule):
+            yield job
+
+    async def _poll(self, job_id: str, schedule: _PollSchedule) -> AsyncIterator[Job]:
+        """`poll()`'s loop, on a schedule the caller built."""
+        if schedule.out_of_attempts():
+            return
         last_status = None
         while True:
-            try:
-                job = await self.get_job(job_id)
-            except (KawaError, httpx2.TransportError) as exc:
-                wait = schedule.after_error(exc)
-                if wait is None:
-                    raise
-                logger.info(
-                    "poll() retrying job %s in %.0f s after: %r", job_id, wait, exc
-                )
-                await sleep(wait)
-                continue
+            job = await self._retrying(
+                lambda: self.get_job(job_id), schedule, f"poll() retrying job {job_id}"
+            )
             last_status = job.status
             yield job
             if job.is_terminal:

@@ -4,6 +4,7 @@ import html
 import json
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -98,7 +99,7 @@ class _PollSchedule:
         self._interval = min(self._interval * _POLL_BACKOFF, self._max_interval)
         return wait
 
-    def _out_of_attempts(self) -> bool:
+    def out_of_attempts(self) -> bool:
         return self._max_attempts is not None and self.attempts >= self._max_attempts
 
     def _fit_to_deadline(self, wait: float) -> float | None:
@@ -111,14 +112,16 @@ class _PollSchedule:
     def after_check(self) -> float | None:
         """Seconds to wait before the next check, or ``None`` to stop."""
         self.attempts += 1
-        if self._out_of_attempts():
+        if self.out_of_attempts():
             return None
         return self._fit_to_deadline(self._next_wait())
 
-    def after_error(self, exc: Exception) -> float | None:
-        """Seconds to wait before retrying a failed check, or ``None`` to raise."""
+    def after_error(
+        self, exc: Exception, retryable: Callable[[Exception], bool] = _is_transient
+    ) -> float | None:
+        """Seconds to wait before retrying a failed call, or ``None`` to raise."""
         self.attempts += 1
-        if not _is_transient(exc) or self._out_of_attempts():
+        if not retryable(exc) or self.out_of_attempts():
             return None
         wait = self._next_wait()
         if isinstance(exc, KawaError):
