@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import html
 import json
-import mimetypes
 import re
 import time
 from pathlib import Path
@@ -14,6 +13,15 @@ from pydantic import BaseModel, ValidationError
 from .exceptions import KawaError, KawaValidationError
 
 DEFAULT_API_URL = "https://api.makimoto.ai"
+
+# Fixed rather than guessed: mimetypes' answers for .m4a and .flac vary by
+# Python version and platform. The API rejects anything else with a 415.
+_CONTENT_TYPE_BY_EXTENSION = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".flac": "audio/flac",
+}
 
 # Files above this size use a presigned upload rather than a direct one.
 MULTIPART_MAX_BYTES = 4 * 1024 * 1024
@@ -231,7 +239,9 @@ class _BaseKawaClient:
 
     @staticmethod
     def _content_type(path: Path) -> str:
-        return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        return _CONTENT_TYPE_BY_EXTENSION.get(
+            path.suffix.lower(), "application/octet-stream"
+        )
 
     @staticmethod
     def _multipart_fields(
