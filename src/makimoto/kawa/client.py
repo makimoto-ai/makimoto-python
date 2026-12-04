@@ -164,6 +164,7 @@ class KawaClient(_BaseKawaClient):
         language: str | None = None,
         created_after: str | None = None,
         job_id: str | None = None,
+        flow_run_id: str | None = None,
     ) -> TranscriptionPage:
         """GET /v1/transcriptions - one page of jobs for the authenticated account.
 
@@ -171,9 +172,10 @@ class KawaClient(_BaseKawaClient):
         at 100; pass ``cursor=page.next_cursor`` to fetch the next page,
         ``next_cursor`` is ``None`` once there's nothing left. ``status``,
         ``job_type`` (``"transcription"``, ``"summary"``, or ``"tags"``),
-        ``language``, ``created_after`` (an ISO 8601 timestamp), and
-        ``job_id`` (a UUID) are optional filters, composed with AND where
-        more than one is given. With no ``job_type``, every job type is
+        ``language``, ``created_after`` (an ISO 8601 timestamp), ``job_id``
+        (a UUID), and ``flow_run_id`` (the UUID of the Flow run the jobs
+        were steps of) are optional filters, composed with AND where more
+        than one is given. With no ``job_type``, every job type is
         returned, the API applies no implicit filter of its own.
 
         Every argument is passed straight through as a query parameter (
@@ -190,6 +192,7 @@ class KawaClient(_BaseKawaClient):
             "language": language,
             "created_after": created_after,
             "job_id": job_id,
+            "flow_run_id": flow_run_id,
         }
         query = {k: v for k, v in params.items() if v is not None}
         body = self._request("GET", "/v1/transcriptions", params=query)
@@ -204,6 +207,7 @@ class KawaClient(_BaseKawaClient):
         language: str | None = None,
         created_after: str | None = None,
         job_id: str | None = None,
+        flow_run_id: str | None = None,
     ) -> Iterator[Job]:
         """Yield every matching job, fetching further pages automatically.
 
@@ -211,7 +215,9 @@ class KawaClient(_BaseKawaClient):
         all matching jobs rather than one page at a time. `page_size`
         controls the underlying per-request `limit` (server default 10, capped
         at 100), not how many jobs this yields overall, use `list_jobs`
-        directly if you need explicit control over paging instead.
+        directly if you need explicit control over paging instead. The
+        filters, ``flow_run_id`` included, are the same as `list_jobs()`'s
+        and are sent with every page's request.
         """
         cursor: str | None = None
         while True:
@@ -223,6 +229,7 @@ class KawaClient(_BaseKawaClient):
                 language=language,
                 created_after=created_after,
                 job_id=job_id,
+                flow_run_id=flow_run_id,
             )
             yield from page.transcriptions
             if page.next_cursor is None:
