@@ -66,6 +66,28 @@ async def test_list_jobs_success(httpx2_mock):
     assert page.next_cursor is None
 
 
+async def test_list_jobs_captures_flow_run_and_trace_ids(httpx2_mock):
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "transcriptions": [
+                    {
+                        "job_id": "a",
+                        "type": "transcription",
+                        "status": "succeeded",
+                        "flow_run_id": "22222222-2222-2222-2222-222222222222",
+                        "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+                    }
+                ]
+            },
+        )
+    )
+    job = (await make_client().list_jobs()).transcriptions[0]
+    assert job.flow_run_id == "22222222-2222-2222-2222-222222222222"
+    assert job.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+
+
 async def test_list_jobs_sends_pagination_and_filters(httpx2_mock):
     route = httpx2_mock.get(f"{BASE_URL}/v1/transcriptions").mock(
         return_value=httpx.Response(200, json={"transcriptions": []})
@@ -205,6 +227,50 @@ async def test_get_job_success(httpx2_mock):
     assert job.is_terminal
     assert isinstance(job.result, TranscriptResult)
     assert job.result.full_text == "hello world"
+
+
+async def test_get_job_captures_edit_and_input_fields(httpx2_mock):
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/s1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "job_id": "s1",
+                "type": "summary",
+                "status": "succeeded",
+                "updated_at": "2026-11-02T09:15:00.000Z",
+                "edited_at": "2026-11-03T10:00:00.000Z",
+                "can_revert": True,
+                "input_text": "Speaker 0: my bill is wrong",
+                "result": {"topic": "Billing", "summary": "A billing dispute."},
+            },
+        )
+    )
+    job = await make_client().get_job("s1")
+    assert job.updated_at == "2026-11-02T09:15:00.000Z"
+    assert job.edited_at == "2026-11-03T10:00:00.000Z"
+    assert job.can_revert is True
+    assert job.input_text == "Speaker 0: my bill is wrong"
+    assert job.content_expired is False
+
+
+async def test_get_job_content_expired_has_no_result(httpx2_mock):
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "job_id": "abc",
+                "type": "transcription",
+                "status": "succeeded",
+                "updated_at": "2026-08-26T02:17:40.398Z",
+                "edited_at": None,
+                "content_expired": True,
+            },
+        )
+    )
+    job = await make_client().get_job("abc")
+    assert job.content_expired is True
+    assert job.status == "succeeded"
+    assert job.result is None
 
 
 async def test_get_job_raises_on_malformed_response(httpx2_mock):
