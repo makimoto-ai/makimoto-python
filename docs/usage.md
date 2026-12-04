@@ -28,6 +28,19 @@ for update in client.poll(job.job_id):
     print(update.status)
 ```
 
+Or have the API fetch the audio from an HTTPS link, such as a presigned link to your own storage, with `audio_auth` if its host needs credentials (`kawa.AudioBearerAuth` or `kawa.AudioBasicAuth`). The call returns at once with a `queued` job. If the file can't be fetched or used, the job ends `failed`, with an `error.code` such as `audio_fetch_failed`:
+
+```python
+job = client.create_transcription_from_url(
+    "https://files.example.com/calls/call-42.mp3",
+    audio_auth=kawa.AudioBearerAuth(token="<your storage token>"),
+    language="en",
+)
+
+for update in client.poll(job.job_id):
+    print(update.status)
+```
+
 Once a transcription has succeeded, summarise or tag it by its `job_id`. Both return a new job, fetched or polled the same way as a transcription, through its own `job_id`, not the source transcription's:
 
 ```python

@@ -57,6 +57,16 @@
       show_root_heading: true
       heading_level: 3
 
+::: makimoto.kawa.AudioBasicAuth
+    options:
+      show_root_heading: true
+      heading_level: 3
+
+::: makimoto.kawa.AudioBearerAuth
+    options:
+      show_root_heading: true
+      heading_level: 3
+
 ## Exceptions
 
 ::: makimoto.kawa.KawaError

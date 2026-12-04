@@ -11,6 +11,7 @@ import httpx2
 from pydantic import BaseModel, ValidationError
 
 from .exceptions import KawaError, KawaValidationError
+from .models import AudioAuth
 
 DEFAULT_API_URL = "https://api.makimoto.ai"
 
@@ -255,15 +256,24 @@ class _BaseKawaClient:
         return fields
 
     @staticmethod
-    def _upload_job_body(
-        upload_id: str, language: str | None, metadata: dict[str, Any] | None
+    def _json_job_body(
+        *,
+        upload_id: str | None = None,
+        audio_url: str | None = None,
+        audio_auth: AudioAuth | None = None,
+        language: str | None,
+        metadata: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"upload_id": upload_id}
-        if language and language.strip():
-            body["language"] = language.strip()
-        if metadata:
-            body["metadata"] = metadata
-        return body
+        """``POST /v1/transcriptions``'s JSON body, naming the audio by
+        ``upload_id`` or by ``audio_url``; unset fields are left out."""
+        body = {
+            "upload_id": upload_id,
+            "audio_url": audio_url,
+            "audio_auth": audio_auth.model_dump() if audio_auth else None,
+            "language": (language or "").strip() or None,
+            "metadata": metadata or None,
+        }
+        return {k: v for k, v in body.items() if v is not None}
 
     @staticmethod
     def _check_upload_size(path: Path, upload: _Upload) -> None:

@@ -20,7 +20,7 @@ from ._base import (
     _Upload,
 )
 from .exceptions import KawaError, KawaTimeoutError, error_from_response
-from .models import Job, TranscriptionPage
+from .models import AudioAuth, Job, TranscriptionPage
 
 # Raw request/response logging already comes from httpx2's own "httpx2"
 # logger (enable it directly if that's all you need). This logger is only
@@ -278,7 +278,9 @@ class KawaClient(_BaseKawaClient):
         body = self._request(
             "POST",
             "/v1/transcriptions",
-            json=self._upload_job_body(upload_id, language, metadata),
+            json=self._json_job_body(
+                upload_id=upload_id, language=language, metadata=metadata
+            ),
         )
         return self._parse(Job, body)
 
@@ -307,6 +309,55 @@ class KawaClient(_BaseKawaClient):
             )
         self._check_storage_response(response)
         return upload.upload_id
+
+    def create_transcription_from_url(
+        self,
+        audio_url: str,
+        *,
+        audio_auth: AudioAuth | None = None,
+        language: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> Job:
+        """POST /v1/transcriptions - transcribe audio the API fetches from a link.
+
+        Returns at once with a ``queued`` job; the API fetches the file
+        afterwards. The link must be HTTPS, on a public host and the default
+        port, with no credentials in it (pass those as ``audio_auth``), and
+        lead to an MP3, WAV, M4A or FLAC file of up to 15 MB and 60 minutes.
+        A file that can't be fetched or used doesn't raise here: the job
+        ends ``failed``, with an ``error.code`` such as
+        ``audio_fetch_failed``, ``audio_too_large`` or ``fetch_timeout``.
+        Follow the job with ``poll()``.
+
+        Args:
+            audio_url (str): HTTPS link to the audio, such as a presigned
+                link to your own storage.
+            audio_auth (AudioAuth | None): How to sign in to the link's host,
+                an `AudioBasicAuth` or `AudioBearerAuth`, if it needs one.
+            language (str | None): Optional language hint for transcription.
+            metadata (dict[str, Any] | None): Optional metadata to attach to
+                the job.
+
+        Returns:
+            Job: The newly created job, ``queued``.
+
+        Raises:
+            KawaError: If the API returns a non-2xx response, such as a 400
+                with code ``INVALID_AUDIO_URL`` for a link that breaks one of
+                the rules above.
+            KawaValidationError: If the response doesn't match `Job`'s shape.
+        """
+        body = self._request(
+            "POST",
+            "/v1/transcriptions",
+            json=self._json_job_body(
+                audio_url=audio_url,
+                audio_auth=audio_auth,
+                language=language,
+                metadata=metadata,
+            ),
+        )
+        return self._parse(Job, body)
 
     def get_job(self, job_id: str) -> Job:
         """GET /v1/transcriptions/{job_id} - status, and result once done.
