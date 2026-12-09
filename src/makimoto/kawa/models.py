@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 #: A job's lifecycle ends here; `Job.is_terminal` checks membership in this set.
 TERMINAL_STATUSES = {"succeeded", "failed"}
@@ -50,9 +50,8 @@ class Segment(BaseModel):
 class TranscriptResult(BaseModel):
     """The ``result`` payload returned once a job succeeds. Frozen.
 
-    ``segments`` reads from the API's ``transcript`` key, the Python-facing
-    name stays ``segments`` for readability; the wire format doesn't have to
-    match the attribute name.
+    ``segments`` reads from the API's ``transcript`` key or the Python-facing
+    ``segments`` key used by model dumps.
 
     Attributes:
         language (str | None): Detected or requested language code.
@@ -66,7 +65,9 @@ class TranscriptResult(BaseModel):
     language: str | None = None
     duration_seconds: float | None = None
     words_count: int | None = None
-    segments: list[Segment] = Field(default_factory=list, validation_alias="transcript")
+    segments: list[Segment] = Field(
+        default_factory=list, validation_alias=AliasChoices("transcript", "segments")
+    )
 
     @property
     def full_text(self) -> str:
