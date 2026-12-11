@@ -15,6 +15,7 @@ from makimoto.kawa import (
     KawaValidationError,
     SummaryResult,
     TagsResult,
+    TranscriptionExpiredError,
     TranscriptResult,
 )
 from makimoto.kawa._base import MULTIPART_MAX_BYTES
@@ -651,6 +652,64 @@ def test_create_summary_raises_when_both_sources_given(httpx2_mock):
     assert exc_info.value.status_code == 400
 
 
+EXPIRED_BODY = {
+    "error": {
+        "code": "TRANSCRIPTION_EXPIRED",
+        "message": "The transcription is older than the retention period, so its "
+        "transcript has been deleted.",
+    },
+    "requestId": "req-1",
+}
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("create_summary", "/v1/summarize"), ("create_tags", "/v1/tag")],
+)
+def test_an_expired_transcription_raises_transcription_expired_error(
+    httpx2_mock, method, path
+):
+    httpx2_mock.post(f"{BASE_URL}{path}").mock(
+        return_value=httpx.Response(410, json=EXPIRED_BODY)
+    )
+    with pytest.raises(TranscriptionExpiredError) as exc_info:
+        getattr(make_client(), method)("transcription-1")
+    assert isinstance(exc_info.value, KawaError)
+    assert exc_info.value.status_code == 410
+    assert exc_info.value.code == "TRANSCRIPTION_EXPIRED"
+
+
+def test_another_error_code_raises_a_plain_kawa_error_with_its_code(httpx2_mock):
+    httpx2_mock.post(f"{BASE_URL}/v1/summarize").mock(
+        return_value=httpx.Response(
+            409,
+            json={
+                "error": {
+                    "code": "TRANSCRIPTION_NOT_READY",
+                    "message": "The transcription has not succeeded yet.",
+                    "details": {"status": "processing"},
+                },
+                "requestId": "req-1",
+            },
+        )
+    )
+    with pytest.raises(KawaError) as exc_info:
+        make_client().create_summary("transcription-1")
+    assert type(exc_info.value) is KawaError
+    assert exc_info.value.code == "TRANSCRIPTION_NOT_READY"
+
+
+def test_a_410_without_an_error_code_is_a_plain_kawa_error(httpx2_mock):
+    # The subclass follows error.code, not the status.
+    httpx2_mock.post(f"{BASE_URL}/v1/tag").mock(
+        return_value=httpx.Response(410, json={"message": "Gone"})
+    )
+    with pytest.raises(KawaError) as exc_info:
+        make_client().create_tags("transcription-1")
+    assert type(exc_info.value) is KawaError
+    assert exc_info.value.code is None
+
+
 # -- error handling ------------------------------------------------------------------ #
 
 
@@ -675,6 +734,7 @@ def test_non_json_error_body_does_not_crash(httpx2_mock):
     with pytest.raises(KawaError) as exc_info:
         make_client().get_job("broken")
     assert exc_info.value.status_code == 500
+    assert exc_info.value.code is None
 
 
 def test_connection_error_raises_httpx2_connect_error(httpx2_mock):
@@ -1306,6 +1366,30 @@ def test_timeout_error_survives_pickling():
         "processing",
         1200.0,
     )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TranscriptionExpiredError(410, EXPIRED_BODY, f"{BASE_URL}/v1/tag", {"a": "b"}),
+        KawaError(500, {"raw": "<html>"}, f"{BASE_URL}/v1/tag"),
+        KawaValidationError(
+            200, {}, f"{BASE_URL}/v1/tag", ValueError("bad"), {"a": "b"}
+        ),
+    ],
+    ids=["transcription_expired", "kawa_error", "validation_error"],
+)
+def test_api_errors_survive_pickling(error):
+    copy = pickle.loads(pickle.dumps(error))
+    assert type(copy) is type(error)
+    assert (copy.status_code, copy.body, copy.url, copy.headers, copy.code) == (
+        error.status_code,
+        error.body,
+        error.url,
+        error.headers,
+        error.code,
+    )
+    assert str(copy) == str(error)
 
 
 def test_poll_uses_the_backoff_when_retry_after_is_a_date(httpx2_mock, clock):

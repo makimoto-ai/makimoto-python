@@ -19,7 +19,7 @@ from ._base import (
     _PollSchedule,
     _Upload,
 )
-from .exceptions import KawaError, KawaTimeoutError
+from .exceptions import KawaError, KawaTimeoutError, error_from_response
 from .models import Job, TranscriptionPage
 
 # Raw request/response logging already comes from httpx2's own "httpx2"
@@ -117,7 +117,8 @@ class KawaClient(_BaseKawaClient):
 
         Records `last_status`/`last_headers` for debugging, parses the JSON
         body (falls back to `{"raw": response.text}` if it isn't valid
-        JSON), and raises `KawaError` on any status >= 400.
+        JSON), and raises `KawaError` (or the subclass its ``error.code``
+        names) on any status >= 400.
 
         Args:
             method (str): HTTP method, e.g. ``"GET"`` or ``"POST"``.
@@ -144,11 +145,8 @@ class KawaClient(_BaseKawaClient):
         except ValueError:
             body = {"raw": response.text}
         if response.status_code >= 400:
-            raise KawaError(
-                response.status_code,
-                body,
-                self.last_url,
-                headers=dict(response.headers),
+            raise error_from_response(
+                response.status_code, body, self.last_url, dict(response.headers)
             )
         return body
 
@@ -373,6 +371,8 @@ class KawaClient(_BaseKawaClient):
                 ``processing``).
 
         Raises:
+            TranscriptionExpiredError: If ``transcription_job_id`` names a
+                transcription past its 90-day retention (a 410).
             KawaError: If the API returns a non-2xx response, including a
                 400 when neither or both of the two arguments are given.
             KawaValidationError: If the response doesn't match `Job`'s shape.
@@ -411,6 +411,8 @@ class KawaClient(_BaseKawaClient):
                 ``processing``).
 
         Raises:
+            TranscriptionExpiredError: If ``transcription_job_id`` names a
+                transcription past its 90-day retention (a 410).
             KawaError: If the API returns a non-2xx response, including a
                 400 when neither or both of the two arguments are given.
             KawaValidationError: If the response doesn't match `Job`'s shape.

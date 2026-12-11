@@ -50,6 +50,8 @@ summary_job = client.create_summary(
 )
 ```
 
+After 90 days, summarising or tagging a transcription by its `job_id` raises `kawa.TranscriptionExpiredError`: transcribe the audio again, or pass the text as `transcript_text`.
+
 Also fetch or delete any job (transcription, summary, or tags) directly by its `job_id`:
 
 ```python
