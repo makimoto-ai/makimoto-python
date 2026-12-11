@@ -1,4 +1,4 @@
-"""Integration tests against a real, deployed makimoto-api (staging).
+"""Integration tests against a real, non-production deployment of the API.
 
 Unlike tests/test_kawa.py (fully mocked, no network), these hit a real
 backend. They need STAGING_API_URL and STAGING_API_KEY set in the
