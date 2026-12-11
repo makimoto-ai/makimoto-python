@@ -954,6 +954,52 @@ def test_storage_error_message_is_unescaped(httpx2_mock, tmp_path):
         )
 
 
+# -- create_transcription: a fixed content type per audio format --------------------- #
+
+CONTENT_TYPES = [
+    ("call.mp3", "audio/mpeg"),
+    ("call.wav", "audio/wav"),
+    ("call.m4a", "audio/mp4"),
+    ("call.flac", "audio/flac"),
+    ("call.M4A", "audio/mp4"),
+    ("call.ogg", "application/octet-stream"),
+]
+
+
+@pytest.mark.parametrize(("name", "content_type"), CONTENT_TYPES)
+def test_a_direct_upload_sends_the_formats_content_type(
+    httpx2_mock, tmp_path, name, content_type
+):
+    create = httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json={"job_id": "new-job", "status": "queued"})
+    )
+
+    make_client().create_transcription(audio_of_size(tmp_path, 16, name))
+
+    sent = create.calls.last.request.content
+    file_headers = sent[sent.index(b'name="file"') :].split(b"\r\n\r\n", 1)[0]
+    assert file_headers.endswith(f"\r\nContent-Type: {content_type}".encode())
+
+
+@pytest.mark.parametrize(("name", "content_type"), CONTENT_TYPES)
+def test_a_presigned_upload_asks_for_the_formats_content_type(
+    httpx2_mock, tmp_path, name, content_type
+):
+    uploads, _ = mock_upload(httpx2_mock)
+    httpx2_mock.post(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(202, json={"job_id": "new-job", "status": "queued"})
+    )
+
+    make_client().create_transcription(
+        audio_of_size(tmp_path, MULTIPART_MAX_BYTES + 1, name)
+    )
+
+    assert json.loads(uploads.calls.last.request.content) == {
+        "filename": name,
+        "content_type": content_type,
+    }
+
+
 # -- poll: time limit, backoff and temporary errors ---------------------------------- #
 
 

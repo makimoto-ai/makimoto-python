@@ -251,7 +251,7 @@ class AsyncKawaClient(_BaseKawaClient):
         workload, read the file yourself off-thread and adapt this method.
 
         Args:
-            file_path (str | Path): Path to the MP3 or WAV file to upload.
+            file_path (str | Path): Path to the MP3, WAV, M4A or FLAC file to upload.
             language (str | None): Optional language hint for transcription.
             metadata (dict[str, Any] | None): Optional metadata to attach to
                 the job.
@@ -530,7 +530,7 @@ class AsyncKawaClient(_BaseKawaClient):
         between checks grows and which errors are retried.
 
         Args:
-            file_path (str | Path): Path to the MP3 or WAV file to upload.
+            file_path (str | Path): Path to the MP3, WAV, M4A or FLAC file to upload.
             language (str | None): Optional language hint for transcription.
             metadata (dict[str, Any] | None): Optional metadata to attach to
                 the job.
