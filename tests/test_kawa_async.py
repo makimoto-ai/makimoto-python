@@ -11,9 +11,12 @@ from makimoto.kawa import (
     AsyncKawaClient,
     AudioBasicAuth,
     AudioBearerAuth,
+    JobError,
     KawaError,
     KawaTimeoutError,
     KawaValidationError,
+    RedactedEntity,
+    Segment,
     SummaryResult,
     TranscriptionExpiredError,
     TranscriptResult,
@@ -504,7 +507,11 @@ EXPIRED_BODY = {
 
 @pytest.mark.parametrize(
     ("method", "path"),
-    [("create_summary", "/v1/summarize"), ("create_tags", "/v1/tag")],
+    [
+        ("create_summary", "/v1/summarize"),
+        ("create_tags", "/v1/tag"),
+        ("redact", "/v1/redact"),
+    ],
 )
 async def test_an_expired_transcription_raises_transcription_expired_error(
     httpx2_mock, method, path
@@ -1382,3 +1389,356 @@ async def test_transcribe_retries_an_upload_that_fails_to_start(
 
     assert job.status == "succeeded"
     assert uploads.call_count == 2
+
+
+# -- redact: synchronous, retried only while detection is busy ----------------------- #
+
+REDACTED_BY_JOB = {
+    "redaction_id": "8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b",
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "redacted_text": "Agent: And your name?\nSpeaker 1: [PERSON], NRIC [NRIC].",
+    "entities": [
+        {"type": "PERSON", "start": 33, "end": 45, "score": 0.85},
+        {"type": "NRIC", "start": 52, "end": 61, "score": 0.5},
+    ],
+    "segments": [
+        {
+            "time_start": 0.0,
+            "time_end": 1.4,
+            "speaker_id": 0,
+            "speaker_alias": "Agent",
+            "text": "And your name?",
+        },
+        {
+            "time_start": 1.9,
+            "time_end": 4.6,
+            "speaker_id": 1,
+            "speaker_alias": "",
+            "text": "[PERSON], NRIC [NRIC].",
+        },
+    ],
+    "requestId": "req-1",
+}
+
+REDACTED_TEXT = {
+    "redaction_id": "8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b",
+    "trace_id": None,
+    "redacted_text": "  Customer: [PERSON] here.\n",
+    "entities": [{"type": "PERSON", "start": 12, "end": 24, "score": 0.9}],
+    "requestId": "req-1",
+}
+
+
+def redaction_error(status, code):
+    return httpx.Response(
+        status,
+        json={
+            "error": {
+                "code": code,
+                "message": "Redaction failed.",
+                "details": {"redaction_id": "11111111-1111-1111-1111-111111111111"},
+            },
+            "requestId": "req-1",
+        },
+    )
+
+
+async def test_redact_by_job_id_returns_the_redacted_segments(httpx2_mock):
+    route = httpx2_mock.post(f"{BASE_URL}/v1/redact").mock(
+        return_value=httpx.Response(200, json=REDACTED_BY_JOB)
+    )
+
+    result = await make_client().redact("transcription-1")
+
+    assert json.loads(route.calls.last.request.content) == {
+        "transcription_job_id": "transcription-1"
+    }
+    assert result.redaction_id == "8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b"
+    assert result.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert result.redacted_text.endswith("[PERSON], NRIC [NRIC].")
+    assert result.entities == [
+        RedactedEntity(type="PERSON", start=33, end=45, score=0.85),
+        RedactedEntity(type="NRIC", start=52, end=61, score=0.5),
+    ]
+    assert result.segments == [
+        Segment(
+            time_start=0.0,
+            time_end=1.4,
+            speaker_id=0,
+            speaker_alias="Agent",
+            text="And your name?",
+        ),
+        Segment(
+            time_start=1.9,
+            time_end=4.6,
+            speaker_id=1,
+            speaker_alias="Speaker 1",
+            text="[PERSON], NRIC [NRIC].",
+        ),
+    ]
+
+
+async def test_redact_sends_transcript_text_untrimmed(httpx2_mock):
+    route = httpx2_mock.post(f"{BASE_URL}/v1/redact").mock(
+        return_value=httpx.Response(200, json=REDACTED_TEXT)
+    )
+    text = "  Customer: Tay Wei Ming here.\n"
+
+    result = await make_client().redact(transcript_text=text)
+
+    assert json.loads(route.calls.last.request.content) == {"transcript_text": text}
+    assert result.redacted_text == "  Customer: [PERSON] here.\n"
+    assert result.trace_id is None
+    assert text[12:24] == "Tay Wei Ming"
+    assert result.entities[0].start == 12
+    assert result.segments == []
+
+
+async def test_redact_retries_while_detection_is_busy(httpx2_mock, clock):
+    route = httpx2_mock.post(f"{BASE_URL}/v1/redact").mock(
+        side_effect=[
+            redaction_error(503, "REDACTION_BUSY"),
+            redaction_error(503, "REDACTION_BUSY"),
+            httpx.Response(200, json=REDACTED_TEXT),
+        ]
+    )
+
+    result = await make_client().redact(
+        transcript_text="  Customer: Tay Wei Ming here.\n"
+    )
+
+    assert result.redacted_text == "  Customer: [PERSON] here.\n"
+    assert route.call_count == 3
+    assert clock["sleeps"] == [1, 1.5]
+
+
+async def test_redact_raises_when_detection_stays_busy_for_a_minute(httpx2_mock, clock):
+    httpx2_mock.post(f"{BASE_URL}/v1/redact").mock(
+        return_value=redaction_error(503, "REDACTION_BUSY")
+    )
+
+    with pytest.raises(KawaError) as raised:
+        await make_client().redact(transcript_text="Tay Wei Ming")
+
+    assert raised.value.status_code == 503
+    assert raised.value.code == "REDACTION_BUSY"
+    assert clock["now"] == 60
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [redaction_error(502, "REDACTION_FAILED"), httpx2.ConnectError("connection reset")],
+    ids=["redaction-failed", "network-error"],
+)
+async def test_redact_does_not_retry_another_failure(httpx2_mock, clock, outcome):
+    route = httpx2_mock.post(f"{BASE_URL}/v1/redact").mock(side_effect=[outcome])
+
+    with pytest.raises((KawaError, httpx2.TransportError)):
+        await make_client().redact(transcript_text="Tay Wei Ming")
+
+    assert route.call_count == 1
+    assert clock["sleeps"] == []
+
+
+# -- redaction records: list, get and delete ----------------------------------------- #
+
+SUCCEEDED_RECORD = {
+    "redaction_id": "8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b",
+    "source": "transcription",
+    "transcription_job_id": "3c6e0b8a-7d2f-4b1e-9a5c-2f8d1e4b7a90",
+    "status": "succeeded",
+    "chars": 61,
+    "entity_counts": {"PERSON": 1, "NRIC": 1},
+    "error": None,
+    "duration_ms": 412,
+    "request_id": "req-1",
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "created_at": "2026-11-30T08:15:00.000Z",
+}
+
+FAILED_RECORD = {
+    "redaction_id": "11111111-1111-1111-1111-111111111111",
+    "source": None,
+    "transcription_job_id": None,
+    "status": "failed",
+    "chars": None,
+    "entity_counts": None,
+    "error": {
+        "code": "MISSING_TRANSCRIPT_SOURCE",
+        "message": "Provide exactly one of transcription_job_id or transcript_text.",
+    },
+    "duration_ms": 3,
+    "request_id": "req-2",
+    "trace_id": None,
+    "created_at": "2026-11-30T08:10:00.000Z",
+}
+
+REDACTION_FILTERS = {
+    "status": "failed",
+    "source": "text",
+    "created_after": "2026-11-01T00:00:00Z",
+    "redaction_id": "11111111-1111-1111-1111-111111111111",
+}
+
+
+async def test_list_redactions_sends_pagination_and_filters(httpx2_mock):
+    route = httpx2_mock.get(f"{BASE_URL}/v1/redactions").mock(
+        return_value=httpx.Response(
+            200, json={"redactions": [], "next_cursor": None, "total": 0}
+        )
+    )
+
+    await make_client().list_redactions(
+        limit=5, cursor="prev-cursor", **REDACTION_FILTERS
+    )
+
+    assert dict(route.calls.last.request.url.params) == {
+        "limit": "5",
+        "cursor": "prev-cursor",
+        **REDACTION_FILTERS,
+    }
+
+
+async def test_list_redactions_parses_succeeded_failed_and_expired_records(httpx2_mock):
+    httpx2_mock.get(f"{BASE_URL}/v1/redactions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "redactions": [
+                    {**SUCCEEDED_RECORD, "content_expired": True},
+                    FAILED_RECORD,
+                ],
+                "next_cursor": "page-2",
+                "total": 7,
+                "requestId": "req-3",
+            },
+        )
+    )
+
+    page = await make_client().list_redactions()
+
+    assert (page.next_cursor, page.total) == ("page-2", 7)
+    succeeded, failed = page.redactions
+    assert succeeded.redaction_id == "8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b"
+    assert succeeded.source == "transcription"
+    assert succeeded.transcription_job_id == "3c6e0b8a-7d2f-4b1e-9a5c-2f8d1e4b7a90"
+    assert succeeded.status == "succeeded"
+    assert succeeded.chars == 61
+    assert succeeded.entity_counts == {"PERSON": 1, "NRIC": 1}
+    assert succeeded.content_expired is True
+    assert succeeded.error is None
+    assert succeeded.duration_ms == 412
+    assert succeeded.request_id == "req-1"
+    assert succeeded.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert succeeded.created_at == "2026-11-30T08:15:00.000Z"
+    assert failed.status == "failed"
+    assert failed.error == JobError(
+        code="MISSING_TRANSCRIPT_SOURCE",
+        message="Provide exactly one of transcription_job_id or transcript_text.",
+    )
+    assert failed.source is None
+    assert failed.transcription_job_id is None
+    assert failed.chars is None
+    assert failed.entity_counts is None
+    assert failed.trace_id is None
+    assert failed.content_expired is False
+
+
+async def test_iter_redactions_walks_every_page_with_the_same_filters(httpx2_mock):
+    route = httpx2_mock.get(f"{BASE_URL}/v1/redactions").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    "redactions": [SUCCEEDED_RECORD],
+                    "next_cursor": "page-2",
+                    "total": 2,
+                },
+            ),
+            httpx.Response(
+                200,
+                json={"redactions": [FAILED_RECORD], "next_cursor": None, "total": 2},
+            ),
+        ]
+    )
+
+    records = [
+        r async for r in make_client().iter_redactions(page_size=1, **REDACTION_FILTERS)
+    ]
+
+    assert [r.redaction_id for r in records] == [
+        "8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b",
+        "11111111-1111-1111-1111-111111111111",
+    ]
+    first, second = (dict(call.request.url.params) for call in route.calls)
+    assert first == {"limit": "1", **REDACTION_FILTERS}
+    assert second == {"limit": "1", "cursor": "page-2", **REDACTION_FILTERS}
+
+
+async def test_get_redaction_returns_the_redacted_output(httpx2_mock):
+    httpx2_mock.get(
+        f"{BASE_URL}/v1/redactions/8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                **SUCCEEDED_RECORD,
+                "redacted_text": REDACTED_BY_JOB["redacted_text"],
+                "redacted_segments": REDACTED_BY_JOB["segments"],
+                "requestId": "req-4",
+            },
+        )
+    )
+
+    detail = await make_client().get_redaction("8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b")
+
+    assert detail.status == "succeeded"
+    assert detail.content_expired is False
+    assert detail.entity_counts == {"PERSON": 1, "NRIC": 1}
+    assert (
+        detail.redacted_text
+        == "Agent: And your name?\nSpeaker 1: [PERSON], NRIC [NRIC]."
+    )
+    assert detail.redacted_segments is not None
+    assert detail.redacted_segments[1] == Segment(
+        time_start=1.9,
+        time_end=4.6,
+        speaker_id=1,
+        speaker_alias="Speaker 1",
+        text="[PERSON], NRIC [NRIC].",
+    )
+
+
+async def test_get_redaction_has_no_output_once_expired(httpx2_mock):
+    httpx2_mock.get(
+        f"{BASE_URL}/v1/redactions/8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                **SUCCEEDED_RECORD,
+                "content_expired": True,
+                "redacted_text": None,
+                "redacted_segments": None,
+            },
+        )
+    )
+
+    detail = await make_client().get_redaction("8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b")
+
+    assert detail.content_expired is True
+    assert detail.redacted_text is None
+    assert detail.redacted_segments is None
+
+
+async def test_delete_redaction_sends_a_delete(httpx2_mock):
+    route = httpx2_mock.delete(
+        f"{BASE_URL}/v1/redactions/8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b"
+    ).mock(return_value=httpx.Response(202, json={"requestId": "req-5"}))
+
+    result = await make_client().delete_redaction(
+        "8f14e45f-ceea-4e67-9a3b-1c2d3e4f5a6b"
+    )
+
+    assert result is None
+    assert route.call_count == 1
