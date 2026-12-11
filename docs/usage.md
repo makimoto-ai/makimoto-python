@@ -57,6 +57,8 @@ job = client.get_job(job.job_id)
 client.delete_job(job.job_id)
 ```
 
+A job's content is deleted 90 days after upload. After that, `get_job()` still returns the job and its `status`, but with `content_expired` set to `True` and no `result`, so check `content_expired` before reading `result`.
+
 List past jobs, one page at a time, with optional filters (`status`, `job_type`, `language`, `created_after`, `job_id`). With no `job_type`, every job type (transcription, summary, and tags) is returned:
 
 ```python

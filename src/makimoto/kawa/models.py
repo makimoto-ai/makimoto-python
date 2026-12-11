@@ -152,8 +152,19 @@ class Job(BaseModel):
     The fields below aren't all present on every response;
     each is only sent by specific endpoints:
     - ``received_at`` only on the response to ``create_transcription()``;
-    - ``original_filename``, ``language``, ``audio_seconds``, ``created_at``
-        and ``updated_at`` only on ``list_jobs()``/``iter_jobs()`` entries.
+    - ``content_expired``, ``edited_at``, ``can_revert`` and ``input_text``
+        only on ``get_job()``;
+    - ``original_filename``, ``language``, ``audio_seconds``, ``created_at``,
+        ``flow_run_id`` and ``trace_id`` only on ``list_jobs()``/
+        ``iter_jobs()`` entries;
+    - ``updated_at`` on both ``get_job()`` and ``list_jobs()``/
+        ``iter_jobs()`` entries.
+
+    A job's content is deleted 90 days after upload. ``get_job()`` then
+    returns it with ``content_expired`` set to `True` and no ``result`` or
+    ``input_text``, even if it ``succeeded``; check ``content_expired``
+    before reading ``result``. A list entry doesn't carry the flag, so
+    there it stays `False` even for an expired job.
 
     ``type`` is present on both ``get_job()`` and ``list_jobs()``/
     ``iter_jobs()`` entries, always ``"transcription"``, ``"summary"`` or
@@ -188,8 +199,30 @@ class Job(BaseModel):
             `iter_jobs()` entries.
         created_at (str | None): Only on `list_jobs()`/
             `iter_jobs()` entries.
-        updated_at (str | None): Only on `list_jobs()`/
-            `iter_jobs()` entries.
+        updated_at (str | None): When the job last changed, on `get_job()`
+            and on `list_jobs()`/`iter_jobs()` entries.
+        content_expired (bool): `True` once the job's content was deleted
+            at the end of the 90-day retention period, only on `get_job()`.
+            For a summary or tags job the 90 days count from the upload of
+            the transcription it was made from. `result` and `input_text`
+            are then `None`, even on a ``succeeded`` job; `status`, `type`
+            and usage are kept. `False` otherwise, and always `False` on a
+            `list_jobs()`/`iter_jobs()` entry.
+        edited_at (str | None): When the result was last edited in the
+            Makimoto dashboard, only on `get_job()`; `None` if it never was.
+        can_revert (bool): `True` when an edited result can be reverted in
+            the Makimoto dashboard to the one the job first produced, only
+            on `get_job()`.
+        input_text (str | None): The exact text a summary or tags job sent
+            for processing, only on `get_job()`. `None` for a transcription,
+            an older summary or tags job, or once `content_expired`.
+        flow_run_id (str | None): The Flow run this job was one step of,
+            only on `list_jobs()`/`iter_jobs()` entries; `None` for a
+            Playground run or a direct API call.
+        trace_id (str | None): W3C trace id of the request that created the
+            job, only on `list_jobs()`/`iter_jobs()` entries. Quote it with
+            the `job_id` when reporting a problem. `None` for a job created
+            before tracing was enabled.
     """
 
     job_id: str
@@ -204,6 +237,12 @@ class Job(BaseModel):
     audio_seconds: float | None = None
     created_at: str | None = None
     updated_at: str | None = None
+    content_expired: bool = False
+    edited_at: str | None = None
+    can_revert: bool = False
+    input_text: str | None = None
+    flow_run_id: str | None = None
+    trace_id: str | None = None
 
     @model_validator(mode="before")
     @classmethod

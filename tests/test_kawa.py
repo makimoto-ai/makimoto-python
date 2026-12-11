@@ -98,6 +98,37 @@ def test_list_jobs_captures_all_list_only_fields(httpx2_mock):
     assert job.updated_at == "2026-08-26T02:17:40.398Z"
 
 
+def test_list_jobs_captures_flow_run_and_trace_ids(httpx2_mock):
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "transcriptions": [
+                    {
+                        "job_id": "a",
+                        "type": "transcription",
+                        "status": "succeeded",
+                        "flow_run_id": "22222222-2222-2222-2222-222222222222",
+                        "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+                    },
+                    {
+                        "job_id": "b",
+                        "type": "transcription",
+                        "status": "succeeded",
+                        "flow_run_id": None,
+                        "trace_id": None,
+                    },
+                ]
+            },
+        )
+    )
+    from_flow, direct = make_client().list_jobs().transcriptions
+    assert from_flow.flow_run_id == "22222222-2222-2222-2222-222222222222"
+    assert from_flow.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert direct.flow_run_id is None
+    assert direct.trace_id is None
+
+
 def test_list_jobs_exposes_next_cursor(httpx2_mock):
     httpx2_mock.get(f"{BASE_URL}/v1/transcriptions").mock(
         return_value=httpx.Response(
@@ -124,6 +155,7 @@ def test_list_jobs_sends_pagination_and_filters(httpx2_mock):
         language="en",
         created_after="2026-01-01T00:00:00Z",
         job_id="11111111-1111-1111-1111-111111111111",
+        flow_run_id="22222222-2222-2222-2222-222222222222",
     )
     sent = route.calls.last.request.url.params
     assert sent["limit"] == "5"
@@ -133,6 +165,7 @@ def test_list_jobs_sends_pagination_and_filters(httpx2_mock):
     assert sent["language"] == "en"
     assert sent["created_after"] == "2026-01-01T00:00:00Z"
     assert sent["job_id"] == "11111111-1111-1111-1111-111111111111"
+    assert sent["flow_run_id"] == "22222222-2222-2222-2222-222222222222"
 
 
 def test_list_jobs_filters_by_job_type(httpx2_mock):
@@ -218,6 +251,31 @@ def test_iter_jobs_passes_job_type_filter_on_every_page(httpx2_mock):
     assert route.calls.last.request.url.params["type"] == "tags"
 
 
+def test_iter_jobs_passes_flow_run_id_on_every_page(httpx2_mock):
+    route = httpx2_mock.get(f"{BASE_URL}/v1/transcriptions").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={"transcriptions": [{"job_id": "a"}], "next_cursor": "page-2"},
+            ),
+            httpx.Response(200, json={"transcriptions": [{"job_id": "b"}]}),
+        ]
+    )
+    job_ids = [
+        job.job_id
+        for job in make_client().iter_jobs(
+            flow_run_id="22222222-2222-2222-2222-222222222222"
+        )
+    ]
+    assert job_ids == ["a", "b"]
+    first, second = (dict(call.request.url.params) for call in route.calls)
+    assert first == {"flow_run_id": "22222222-2222-2222-2222-222222222222"}
+    assert second == {
+        "flow_run_id": "22222222-2222-2222-2222-222222222222",
+        "cursor": "page-2",
+    }
+
+
 # -- get_job --------------------------------------------------------------- #
 
 
@@ -251,6 +309,69 @@ def test_get_job_success(httpx2_mock):
     assert job.type == "transcription"
     assert isinstance(job.result, TranscriptResult)
     assert job.result.full_text == "hello world"
+
+
+def test_get_job_captures_edit_and_input_fields(httpx2_mock):
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/s1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "job_id": "s1",
+                "type": "summary",
+                "status": "succeeded",
+                "updated_at": "2026-11-02T09:15:00.000Z",
+                "edited_at": "2026-11-03T10:00:00.000Z",
+                "can_revert": True,
+                "source_job_id": "abc",
+                "input_text": "Speaker 0: my bill is wrong\nSpeaker 1: let me check",
+                "result": {"topic": "Billing", "summary": "A billing dispute."},
+            },
+        )
+    )
+    job = make_client().get_job("s1")
+    assert job.updated_at == "2026-11-02T09:15:00.000Z"
+    assert job.edited_at == "2026-11-03T10:00:00.000Z"
+    assert job.can_revert is True
+    assert job.input_text == "Speaker 0: my bill is wrong\nSpeaker 1: let me check"
+    assert job.content_expired is False
+    assert isinstance(job.result, SummaryResult)
+
+
+def test_get_job_defaults_when_new_fields_are_absent(httpx2_mock):
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(
+        return_value=httpx.Response(
+            200, json={"job_id": "abc", "type": "transcription", "status": "queued"}
+        )
+    )
+    job = make_client().get_job("abc")
+    assert job.content_expired is False
+    assert job.edited_at is None
+    assert job.can_revert is False
+    assert job.input_text is None
+    assert job.flow_run_id is None
+    assert job.trace_id is None
+
+
+def test_get_job_content_expired_has_no_result(httpx2_mock):
+    httpx2_mock.get(f"{BASE_URL}/v1/transcriptions/abc").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "job_id": "abc",
+                "type": "transcription",
+                "status": "succeeded",
+                "updated_at": "2026-08-26T02:17:40.398Z",
+                "edited_at": None,
+                "content_expired": True,
+            },
+        )
+    )
+    job = make_client().get_job("abc")
+    assert job.content_expired is True
+    assert job.status == "succeeded"
+    assert job.is_terminal
+    assert job.result is None
+    assert job.input_text is None
 
 
 def test_kawa_validation_error_is_a_kawa_error():
