@@ -1,11 +1,55 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 #: A job's lifecycle ends here; `Job.is_terminal` checks membership in this set.
 TERMINAL_STATUSES = {"succeeded", "failed"}
+
+
+class AudioBasicAuth(BaseModel):
+    """HTTP Basic sign-in for the host of an ``audio_url``. Frozen.
+
+    Pass it as ``audio_auth`` to `KawaClient.create_transcription_from_url()`.
+    The API holds it encrypted until the fetch and never stores it with the
+    job. ``password`` is left out of ``repr()`` and ``str()``, so logging the
+    object doesn't leak it.
+
+    Attributes:
+        type (Literal["basic"]): Always ``"basic"``.
+        username (str): The user name, with no colon or control characters.
+        password (str): The password, with no control characters.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["basic"] = "basic"
+    username: str
+    password: str = Field(repr=False)
+
+
+class AudioBearerAuth(BaseModel):
+    """Bearer-token sign-in for the host of an ``audio_url``. Frozen.
+
+    Pass it as ``audio_auth`` to `KawaClient.create_transcription_from_url()`.
+    The API holds it encrypted until the fetch and never stores it with the
+    job. ``token`` is left out of ``repr()`` and ``str()``, so logging the
+    object doesn't leak it.
+
+    Attributes:
+        type (Literal["bearer"]): Always ``"bearer"``.
+        token (str): The token, in visible ASCII characters.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["bearer"] = "bearer"
+    token: str = Field(repr=False)
+
+
+#: How to sign in to the host of an ``audio_url``.
+AudioAuth = AudioBasicAuth | AudioBearerAuth
 
 
 class Segment(BaseModel):
@@ -151,7 +195,8 @@ class Job(BaseModel):
 
     The fields below aren't all present on every response;
     each is only sent by specific endpoints:
-    - ``received_at`` only on the response to ``create_transcription()``;
+    - ``received_at`` only on the response to ``create_transcription()``
+        and ``create_transcription_from_url()``;
     - ``content_expired``, ``edited_at``, ``can_revert`` and ``input_text``
         only on ``get_job()``;
     - ``original_filename``, ``language``, ``audio_seconds``, ``created_at``,
@@ -189,7 +234,8 @@ class Job(BaseModel):
             job's result, once ``succeeded``; its shape follows ``type``.
         error (JobError | None): The failure detail, once ``failed``.
         received_at (str | None): Submission timestamp, only on
-            `KawaClient.create_transcription()`'s response.
+            `KawaClient.create_transcription()`'s and
+            `KawaClient.create_transcription_from_url()`'s response.
         original_filename (str | None): Only on `list_jobs()`/
             `iter_jobs()` entries.
         language (str | None): Requested/submission-time language code, only
