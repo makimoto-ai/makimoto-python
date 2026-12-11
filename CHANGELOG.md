@@ -4,6 +4,71 @@ All notable changes to `makimoto-kawa` are documented here. Format loosely follo
 
 <!-- version list -->
 
+## v0.4.0 (2026-12-11)
+
+### Bug Fixes
+
+- Send a fixed content type for MP3, WAV, M4A and FLAC
+  ([#22](https://github.com/makimoto-ai/makimoto-python/pull/22),
+  [`3e2a86c`](https://github.com/makimoto-ai/makimoto-python/commit/3e2a86c506f0277f8271602460c0069e1a4ff70d))
+
+### Documentation
+
+- Simplify integration test setup ([#30](https://github.com/makimoto-ai/makimoto-python/pull/30),
+  [`2a29e30`](https://github.com/makimoto-ai/makimoto-python/commit/2a29e303e6ea4d90d033d827791596b663ce16d0))
+
+### Features
+
+- Add idempotency_key to create_transcription
+  ([#26](https://github.com/makimoto-ai/makimoto-python/pull/26),
+  [`c59ccfe`](https://github.com/makimoto-ai/makimoto-python/commit/c59ccfe89efa7242e592fcdcb114fce70d984271))
+
+- Add idempotency_key, and retry transcribe()'s submission safely
+  ([#26](https://github.com/makimoto-ai/makimoto-python/pull/26),
+  [`c59ccfe`](https://github.com/makimoto-ai/makimoto-python/commit/c59ccfe89efa7242e592fcdcb114fce70d984271))
+
+- Add redact() and the redaction result models
+  ([#27](https://github.com/makimoto-ai/makimoto-python/pull/27),
+  [`86d696a`](https://github.com/makimoto-ai/makimoto-python/commit/86d696a50e685cbb8f44bab7966c6c2189703f02))
+
+- Add redaction ([#27](https://github.com/makimoto-ai/makimoto-python/pull/27),
+  [`86d696a`](https://github.com/makimoto-ai/makimoto-python/commit/86d696a50e685cbb8f44bab7966c6c2189703f02))
+
+- Create a transcription from an audio URL
+  ([#25](https://github.com/makimoto-ai/makimoto-python/pull/25),
+  [`f861f20`](https://github.com/makimoto-ai/makimoto-python/commit/f861f20867c4aa86f5bcf5cd42795a83e9fed415))
+
+- Filter list_jobs and iter_jobs by flow_run_id
+  ([#23](https://github.com/makimoto-ai/makimoto-python/pull/23),
+  [`790971c`](https://github.com/makimoto-ai/makimoto-python/commit/790971c3be357eff65922ca448ed5f251c9b90f8))
+
+- List, get and delete redaction records
+  ([#27](https://github.com/makimoto-ai/makimoto-python/pull/27),
+  [`86d696a`](https://github.com/makimoto-ai/makimoto-python/commit/86d696a50e685cbb8f44bab7966c6c2189703f02))
+
+- Raise TranscriptionExpiredError for an expired transcription
+  ([#24](https://github.com/makimoto-ai/makimoto-python/pull/24),
+  [`a0b87ed`](https://github.com/makimoto-ai/makimoto-python/commit/a0b87edf639033dd697bd7cba56bc35f3e01e73b))
+
+- Retry transcribe()'s submission under one idempotency key
+  ([#26](https://github.com/makimoto-ai/makimoto-python/pull/26),
+  [`c59ccfe`](https://github.com/makimoto-ai/makimoto-python/commit/c59ccfe89efa7242e592fcdcb114fce70d984271))
+
+- Show content_expired and other new fields on Job
+  ([#23](https://github.com/makimoto-ai/makimoto-python/pull/23),
+  [`790971c`](https://github.com/makimoto-ai/makimoto-python/commit/790971c3be357eff65922ca448ed5f251c9b90f8))
+
+- Show content_expired, edited_at and other new API fields on Job
+  ([#23](https://github.com/makimoto-ai/makimoto-python/pull/23),
+  [`790971c`](https://github.com/makimoto-ai/makimoto-python/commit/790971c3be357eff65922ca448ed5f251c9b90f8))
+
+### Refactoring
+
+- Share one retry loop between poll() and job creation
+  ([#26](https://github.com/makimoto-ai/makimoto-python/pull/26),
+  [`c59ccfe`](https://github.com/makimoto-ai/makimoto-python/commit/c59ccfe89efa7242e592fcdcb114fce70d984271))
+
+
 ## v0.3.1 (2026-12-02)
 
 ### Bug Fixes
