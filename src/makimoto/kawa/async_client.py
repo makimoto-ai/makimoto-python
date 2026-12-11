@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
+import uuid
 from asyncio import sleep
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import httpx2
 
@@ -28,6 +29,8 @@ from .models import AudioAuth, Job, TranscriptionPage
 # propagation.
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+
+_T = TypeVar("_T")
 
 
 class AsyncKawaClient(_BaseKawaClient):
@@ -113,7 +116,14 @@ class AsyncKawaClient(_BaseKawaClient):
 
     # -- internals ---------------------------------------------------------- #
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """The one place every HTTP call goes through.
 
         Records `last_status`/`last_headers` for debugging, parses the JSON
@@ -124,6 +134,8 @@ class AsyncKawaClient(_BaseKawaClient):
         Args:
             method (str): HTTP method, e.g. ``"GET"`` or ``"POST"``.
             path (str): Request path, appended to ``api_url``.
+            headers (dict[str, str] | None): Headers to send as well as
+                the Authorization header, overriding it on a clash.
             **kwargs (Any): Forwarded to ``httpx2.AsyncClient.request``; a
                 ``timeout`` key overrides ``self.timeout`` for this call.
 
@@ -136,7 +148,11 @@ class AsyncKawaClient(_BaseKawaClient):
         # Upload streams the file, so allow a longer timeout for POST.
         timeout = kwargs.pop("timeout", self.timeout)
         response = await self._session.request(
-            method, self._url(path), headers=self._headers(), timeout=timeout, **kwargs
+            method,
+            self._url(path),
+            headers={**self._headers(), **(headers or {})},
+            timeout=timeout,
+            **kwargs,
         )
         self.last_status = response.status_code
         self.last_headers = dict(response.headers)
@@ -150,6 +166,23 @@ class AsyncKawaClient(_BaseKawaClient):
                 response.status_code, body, self.last_url, dict(response.headers)
             )
         return body
+
+    async def _retrying(
+        self, call: Callable[[], Awaitable[_T]], schedule: _PollSchedule, label: str
+    ) -> _T:
+        """Await `call`, retrying a temporary failure until `schedule` says stop.
+
+        Logs each retry at INFO as ``"<label> in <wait> s after: <error>"``.
+        """
+        while True:
+            try:
+                return await call()
+            except (KawaError, httpx2.TransportError) as exc:
+                wait = schedule.after_error(exc)
+                if wait is None:
+                    raise
+                logger.info("%s in %.0f s after: %r", label, wait, exc)
+                await sleep(wait)
 
     # -- endpoints ---------------------------------------------------------- #
 
@@ -242,6 +275,7 @@ class AsyncKawaClient(_BaseKawaClient):
         *,
         language: str | None = None,
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> Job:
         """POST /v1/transcriptions - submit a recording for transcription.
 
@@ -255,50 +289,81 @@ class AsyncKawaClient(_BaseKawaClient):
         read from local/network storage); if that's a problem for your
         workload, read the file yourself off-thread and adapt this method.
 
+        Pass ``idempotency_key`` to make the request safe to repeat, for
+        example after a timeout. A later request from the same account with
+        the same key creates nothing: it returns the job the first request
+        created, in its current status, and ignores its own other arguments.
+        The API answers such a repeat with 200 rather than 202, so
+        ``client.last_status`` tells the two apart. The key stays with its
+        job, a failed one included, until the job is deleted, so trying a
+        failed job again needs a new key.
+
         Args:
             file_path (str | Path): Path to the MP3, WAV, M4A or FLAC file to upload.
             language (str | None): Optional language hint for transcription.
             metadata (dict[str, Any] | None): Optional metadata to attach to
                 the job.
+            idempotency_key (str | None): Sent as the ``Idempotency-Key``
+                header: 1 to 255 printable ASCII characters, such as a new
+                UUID for each job you mean to create.
 
         Returns:
-            Job: The newly created job (typically ``queued`` or ``processing``).
+            Job: The newly created job (typically ``queued`` or ``processing``),
+                or the job an earlier request with the same
+                ``idempotency_key`` created.
 
         Raises:
             KawaError: If the API, or storage for a large file, returns a
-                non-2xx response.
+                non-2xx response, such as a 400 with code
+                ``INVALID_IDEMPOTENCY_KEY`` for a malformed key.
             KawaValidationError: If the response doesn't match `Job`'s shape.
         """
         path = Path(file_path)
-        mime = self._content_type(path)
-        if path.stat().st_size <= MULTIPART_MAX_BYTES:
+        upload_id = await self._upload_if_large(path)
+        return await self._submit(path, upload_id, language, metadata, idempotency_key)
+
+    async def _submit(
+        self,
+        path: Path,
+        upload_id: str | None,
+        language: str | None,
+        metadata: dict[str, Any] | None,
+        idempotency_key: str | None,
+    ) -> Job:
+        """POST /v1/transcriptions with the file itself, or with its upload_id."""
+        headers = self._idempotency_header(idempotency_key)
+        if upload_id is None:
             with path.open("rb") as handle:
                 body = await self._request(
                     "POST",
                     "/v1/transcriptions",
-                    files={"file": (path.name, handle, mime)},
+                    headers=headers,
+                    files={"file": (path.name, handle, self._content_type(path))},
                     data=self._multipart_fields(language, metadata),
                     timeout=120.0,
                 )
-            return self._parse(Job, body)
-
-        upload_id = await self._upload(path, mime)
-        body = await self._request(
-            "POST",
-            "/v1/transcriptions",
-            json=self._json_job_body(
-                upload_id=upload_id, language=language, metadata=metadata
-            ),
-        )
+        else:
+            body = await self._request(
+                "POST",
+                "/v1/transcriptions",
+                headers=headers,
+                json=self._json_job_body(
+                    upload_id=upload_id, language=language, metadata=metadata
+                ),
+            )
         return self._parse(Job, body)
 
-    async def _upload(self, path: Path, mime: str) -> str:
-        """Send `path` to storage with a presigned form; return its upload_id.
+    async def _upload_if_large(self, path: Path) -> str | None:
+        """Send a file over 4 MB to storage with a presigned form; return its
+        upload_id, or ``None`` for a smaller file, which goes in the request.
 
         Storage gets its own bare client, not `self._session`: the signed form is
         its only credential, and a session's default headers (an API key, say)
         must not reach it.
         """
+        if path.stat().st_size <= MULTIPART_MAX_BYTES:
+            return None
+        mime = self._content_type(path)
         upload = self._parse(
             _Upload,
             await self._request(
@@ -326,6 +391,7 @@ class AsyncKawaClient(_BaseKawaClient):
         audio_auth: AudioAuth | None = None,
         language: str | None = None,
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> Job:
         """POST /v1/transcriptions - transcribe audio the API fetches from a link.
 
@@ -338,6 +404,13 @@ class AsyncKawaClient(_BaseKawaClient):
         ``audio_fetch_failed``, ``audio_too_large`` or ``fetch_timeout``.
         Follow the job with ``poll()``.
 
+        ``idempotency_key`` makes the request safe to repeat, as for
+        `create_transcription()`: a repeat returns the first request's job
+        with 200 rather than 202 (see ``client.last_status``), and a failed
+        job keeps its key until it is deleted. A 503 with code
+        ``AUDIO_FETCH_UNAVAILABLE`` frees the key, so the same request, key
+        included, can be sent again shortly.
+
         Args:
             audio_url (str): HTTPS link to the audio, such as a presigned
                 link to your own storage.
@@ -346,9 +419,13 @@ class AsyncKawaClient(_BaseKawaClient):
             language (str | None): Optional language hint for transcription.
             metadata (dict[str, Any] | None): Optional metadata to attach to
                 the job.
+            idempotency_key (str | None): Sent as the ``Idempotency-Key``
+                header: 1 to 255 printable ASCII characters, such as a new
+                UUID for each job you mean to create.
 
         Returns:
-            Job: The newly created job, ``queued``.
+            Job: The newly created job, ``queued``, or the job an earlier
+                request with the same ``idempotency_key`` created.
 
         Raises:
             KawaError: If the API returns a non-2xx response, such as a 400
@@ -359,6 +436,7 @@ class AsyncKawaClient(_BaseKawaClient):
         body = await self._request(
             "POST",
             "/v1/transcriptions",
+            headers=self._idempotency_header(idempotency_key),
             json=self._json_job_body(
                 audio_url=audio_url,
                 audio_auth=audio_auth,
@@ -531,22 +609,19 @@ class AsyncKawaClient(_BaseKawaClient):
             httpx2.TransportError: If a network error is still failing at
                 the time limit.
         """
-        if max_attempts is not None and max_attempts <= 0:
-            return
         schedule = _PollSchedule(interval, max_interval, timeout, max_attempts)
+        async for job in self._poll(job_id, schedule):
+            yield job
+
+    async def _poll(self, job_id: str, schedule: _PollSchedule) -> AsyncIterator[Job]:
+        """`poll()`'s loop, on a schedule the caller built."""
+        if schedule.out_of_attempts():
+            return
         last_status = None
         while True:
-            try:
-                job = await self.get_job(job_id)
-            except (KawaError, httpx2.TransportError) as exc:
-                wait = schedule.after_error(exc)
-                if wait is None:
-                    raise
-                logger.info(
-                    "poll() retrying job %s in %.0f s after: %r", job_id, wait, exc
-                )
-                await sleep(wait)
-                continue
+            job = await self._retrying(
+                lambda: self.get_job(job_id), schedule, f"poll() retrying job {job_id}"
+            )
             last_status = job.status
             yield job
             if job.is_terminal:
@@ -572,6 +647,7 @@ class AsyncKawaClient(_BaseKawaClient):
         *,
         language: str | None = None,
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
         interval: float = 2.0,
         max_interval: float | None = None,
         timeout: float | None = POLL_TIMEOUT_SECONDS,
@@ -589,19 +665,28 @@ class AsyncKawaClient(_BaseKawaClient):
         the default time limit is 20 minutes. See `poll()` for how the wait
         between checks grows and which errors are retried.
 
+        The submission is retried after the same errors as a check, except a
+        429 with code ``QUOTA_EXCEEDED``. Every attempt sends the same
+        ``idempotency_key`` and, for a file over 4 MB, the same upload, so a
+        retry after a lost response can't create a second job. Submission
+        retries and checks share one ``timeout`` and one ``max_attempts``.
+
         Args:
             file_path (str | Path): Path to the MP3, WAV, M4A or FLAC file to upload.
             language (str | None): Optional language hint for transcription.
             metadata (dict[str, Any] | None): Optional metadata to attach to
                 the job.
+            idempotency_key (str | None): Sent with every submission attempt,
+                as for `create_transcription()`. Defaults to a new UUID for
+                each call.
             interval (float): Seconds to wait before the second check.
             max_interval (float | None): Longest wait between checks, in
                 seconds. Defaults to 15, or to ``interval`` (a fixed wait)
                 when ``max_attempts`` is given.
-            timeout (float | None): Seconds to keep polling, or ``None`` for
-                no time limit. Defaults to 20 minutes.
-            max_attempts (int | None): Maximum number of checks, or ``None``
-                for no limit.
+            timeout (float | None): Seconds to keep submitting and polling, or
+                ``None`` for no time limit. Defaults to 20 minutes.
+            max_attempts (int | None): Maximum number of checks, failed
+                submissions included, or ``None`` for no limit.
 
         Returns:
             Job: The job in its terminal state (``succeeded`` or ``failed``).
@@ -612,22 +697,32 @@ class AsyncKawaClient(_BaseKawaClient):
                 time limit. It carries the ``job_id``, so the job can be
                 picked up again with ``poll()``.
             KawaError: If the API returns an error that isn't worth retrying,
-                such as a 400, 401 or 404.
+                such as a 400, 401, 404 or ``QUOTA_EXCEEDED`` 429, or if the
+                submission still fails with a temporary error at the time
+                limit, when there is no job to pick up.
             KawaValidationError: If a response doesn't match `Job`'s shape.
+            httpx2.TransportError: If the submission still fails with a
+                network error at the time limit.
         """
-        job = await self.create_transcription(
-            file_path, language=language, metadata=metadata
+        key = str(uuid.uuid4()) if idempotency_key is None else idempotency_key
+        schedule = _PollSchedule(interval, max_interval, timeout, max_attempts)
+        path = Path(file_path)
+        # A retry reuses the upload: each new one stays open for a day, and
+        # the API refuses more than 20 open at once.
+        upload_id = await self._retrying(
+            lambda: self._upload_if_large(path),
+            schedule,
+            "transcribe() retrying its upload",
+        )
+        job = await self._retrying(
+            lambda: self._submit(path, upload_id, language, metadata, key),
+            schedule,
+            "transcribe() retrying its submission",
         )
         started = _base._now()
         final = job
         try:
-            async for update in self.poll(
-                job.job_id,
-                interval=interval,
-                max_interval=max_interval,
-                timeout=timeout,
-                max_attempts=max_attempts,
-            ):
+            async for update in self._poll(job.job_id, schedule):
                 final = update
         except (KawaError, httpx2.TransportError) as exc:
             if not _is_transient(exc):

@@ -19,7 +19,7 @@ else:
 
 See the [quickstart examples](https://github.com/makimoto-ai/makimoto-python/blob/main/examples/quickstart.py) for a complete, runnable script; it ships with a small sample audio file, so `python examples/quickstart.py` works out of the box once `MAKIMOTO_API_KEY` is set.
 
-`transcribe()` submits the recording and polls until it's done in one call. After an hour with no traffic the models shut down, and the next job waits several minutes for them to start again, so it keeps polling for up to 20 minutes (`timeout=`), checking less often as the wait goes on and retrying after a 429, a 500, 502, 503 or 504, or a network error. If the job still isn't done it raises `KawaTimeoutError` with the `job_id`; the job carries on server-side, so pick it up with `poll(exc.job_id)`. For manual control (e.g. streaming live status updates to a UI), the lower-level primitives are still there:
+`transcribe()` submits the recording and polls until it's done in one call. After an hour with no traffic the models shut down, and the next job waits several minutes for them to start again, so it keeps polling for up to 20 minutes (`timeout=`), checking less often as the wait goes on and retrying after a 429, a 500, 502, 503 or 504, or a network error. The submission is retried the same way, except after a 429 for an exceeded quota, and every attempt sends the same `idempotency_key` (a new UUID unless you pass one), so a retry can't create a second job. If the submission still fails at the time limit, `transcribe()` raises that error, since there is no job to pick up. If the job still isn't done it raises `KawaTimeoutError` with the `job_id`; the job carries on server-side, so pick it up with `poll(exc.job_id)`. For manual control (e.g. streaming live status updates to a UI), the lower-level primitives are still there:
 
 ```python
 job = client.create_transcription("call.mp3", language="en")
@@ -40,6 +40,8 @@ job = client.create_transcription_from_url(
 for update in client.poll(job.job_id):
     print(update.status)
 ```
+
+Both calls take an `idempotency_key=`, such as `str(uuid.uuid4())`, that makes the request safe to repeat, for example after a timeout. A repeat with the same key creates nothing: it returns the job the first request created, and `client.last_status` is 200 rather than 202. A key stays with its job even if the job fails, so try a failed job again with a new key.
 
 Once a transcription has succeeded, summarise or tag it by its `job_id`. Both return a new job, fetched or polled the same way as a transcription, through its own `job_id`, not the source transcription's:
 
